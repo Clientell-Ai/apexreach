@@ -6,7 +6,7 @@ import { LEVELS, VERSION, formatMarkdown, formatTable, scanFiles } from '../core
 import type { Level, ScanOptions, SourceFile } from '../core/index';
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '.sfdx', '.sf', 'dist', '.vscode']);
-const WANTED = /\.(cls|cls-meta\.xml|genAiFunction-meta\.xml|genAiPlugin-meta\.xml|genAiPlannerBundle-meta\.xml|bot-meta\.xml|flow-meta\.xml|genAiPromptTemplate-meta\.xml|agent|aiAuthoringBundle-meta\.xml|aiAgentDefinition-meta\.xml|aiAgentDefinitionVersion-meta\.xml)$/i;
+const WANTED = /\.(cls|cls-meta\.xml|genAiFunction(-meta\.xml)?|genAiPlugin(-meta\.xml)?|genAiPlannerBundle(-meta\.xml)?|bot(-meta\.xml)?|flow-meta\.xml|genAiPromptTemplate(-meta\.xml)?|agent|aiAuthoringBundle-meta\.xml|aiAgentDefinition-meta\.xml|aiAgentDefinitionVersion-meta\.xml)$/i;
 
 const HELP = `apexreach ${VERSION}
 Find the Apex classes your Salesforce agents can reach, and which of them run in system mode.

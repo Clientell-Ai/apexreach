@@ -22,6 +22,8 @@ export interface ApexOp {
   /** Words in the statement that hint at sensitive fields. */
   sensitiveFields: string[];
   dynamic: boolean;
+  /** Type names in a DML target that are not known sObjects. */
+  unresolvedTypes: string[];
   inClass: string;
 }
 
@@ -68,6 +70,7 @@ export interface Finding {
   effective: string;
   hasDml: boolean;
   objects: string[];
+  unresolvedTypes: string[];
   sensitive: string[];
   inputBound: string[];
   reasons: string[];
@@ -76,6 +79,8 @@ export interface Finding {
   limits: string[];
   ops: { line: number; kind: string; declared: string; effective: string; objects: string[]; text: string }[];
 }
+
+export interface AgentInfo { name: string; label: string; type: 'service' | 'employee' | 'unknown'; botUser: string; agentType: string }
 
 export interface Report {
   tool: 'apexreach';
@@ -89,6 +94,7 @@ export interface Report {
     entryPoints: number; entriesUnresolved: number;
     reachable: number; findings: number;
   };
+  agents: AgentInfo[];
   entries: EntryPoint[];
   unresolvedEntries: { source: string; target: string; reason: string }[];
   findings: Finding[];

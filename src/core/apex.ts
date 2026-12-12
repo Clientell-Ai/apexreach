@@ -56,6 +56,14 @@ const SENSITIVE_FIELD = /\b(ssn|social_?security\w*|tax_?id|dob|birth_?date|date
 const SENSITIVE_STD = /^(contact|account|case|opportunity|user|lead|person\w*|order|contract|quote|asset|campaignmember)$/i;
 const PII_OBJECT_NAME = /(patient|member|claim|employee|customer|applicant|beneficiar|subscriber|payment|invoice|health|medical|account|contact|person|case)/i;
 
+const STD_OBJECTS = new Set(('account contact lead opportunity case user task event campaign campaignmember contract order orderitem product2 pricebook2 pricebookentry asset quote quotelineitem opportunitylineitem opportunitycontactrole opportunityteammember accountteammember accountcontactrole contentversion contentdocument contentdocumentlink attachment note emailmessage feeditem feedcomment casecomment solution group groupmember profile permissionset permissionsetassignment recordtype document folder user userrole organization contactpointemail contactpointphone contactpointaddress individual leadstatus opportunitystage casestatus partner entitlement serviceappointment workorder workorderlineitem workorderlineitem asset assetrelationship campaigninfluence event eventrelation taskrelation approval processinstance processinstancestep processinstanceworkitem contentnote contentfolder knowledgearticle scorecard servicecontract contractlineitem location product2 productitem productrequest timesheet lineitem emailtemplate brandtemplate network networkmember topic topicassignment collaborationgroup collaborationgroupmember apexclass apextrigger setupentityaccess objectpermissions fieldpermissions loginhistory auditrailevent cronjobdetail crontrigger asyncapexjob apexlog reportfeed dashboard report').split(' '));
+const SOBJECT_SUFFIX = /__(c|share|mdt|e|b|x|history|feed|tag|ka|kav|ChangeEvent)$/i;
+/** True when the name is a standard sObject we know, or a custom object style name. */
+export function isKnownSObject(n: string): boolean {
+  const b = n.includes('.') ? n.split('.').pop()! : n;
+  return STD_OBJECTS.has(b.toLowerCase()) || SOBJECT_SUFFIX.test(b) || /(share|history|feed)$/i.test(b) && STD_OBJECTS.has(b.toLowerCase().replace(/(share|history|feed)$/, ''));
+}
+
 export function isSensitiveObject(o: string): boolean {
   const base = o.replace(/__c$|__x$|__mdt$/i, '');
   return SENSITIVE_STD.test(o) || (/__c$/i.test(o) && PII_OBJECT_NAME.test(base));
@@ -177,7 +185,7 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
   const usesStripInaccessible = /Security\s*\.\s*stripInaccessible\b/i.test(code);
   const ops: ApexOp[] = [];
 
-  function addOp(partial: Omit<ApexOp, 'effective' | 'stripped' | 'inClass' | 'line' | 'text'> & { idx: number; end: number }) {
+  function addOp(partial: Omit<ApexOp, 'effective' | 'stripped' | 'inClass' | 'line' | 'text' | 'unresolvedTypes'> & { unresolvedTypes?: string[] } & { idx: number; end: number }) {
     const ri = innermost(regions, partial.idx);
     const stmt = orig.slice(partial.idx, partial.end).replace(/\s+/g, ' ').trim();
     const eff: ApexOp['effective'] =
@@ -185,7 +193,11 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
       : partial.declared === 'system' ? 'system'
       : partial.declared === 'security-enforced' ? 'security-enforced'
       : (apiVersion !== null && apiVersion >= 67 ? 'user' : 'system');
+    const knownObjs = partial.objects.filter((o) => partial.kind === 'dml' || partial.kind === 'database' ? isKnownSObject(o) : true);
+    const unknownObjs = partial.objects.filter((o) => !knownObjs.includes(o));
+    partial = { ...partial, objects: knownObjs };
     ops.push({
+      unresolvedTypes: unknownObjs,
       kind: partial.kind, declared: partial.declared, effective: eff,
       stripped: usesStripInaccessible && eff === 'system' && partial.declared === 'default',
       write: partial.write, objects: partial.objects, line: lineOf(orig, partial.idx), text: stmt.slice(0, 220),
@@ -219,7 +231,7 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
     const qOrig = orig.slice(i + 1, j);
     const qCode = code.slice(i + 1, j);
     const objs = isQ ? objectsFromSoql(qCode) : (/RETURNING\s+([A-Za-z_]\w*)/i.exec(qCode)?.[1] ? [...qCode.matchAll(/RETURNING\s+([\w,()\s]+)/gi)].flatMap((x) => x[1].split(',').map((s) => s.trim().split(/[\s(]/)[0])).filter(Boolean) : []);
-    addOp({ kind: isQ ? 'soql' : 'sosl', declared: modeIn(qCode), write: false, objects: objs, inputBound: boundNames(qCode), sensitiveFields: sensFields(qOrig), dynamic: false, idx: i, end: j + 1 });
+    addOp({ unresolvedTypes: [], kind: isQ ? 'soql' : 'sosl', declared: modeIn(qCode), write: false, objects: objs, inputBound: boundNames(qCode), sensitiveFields: sensFields(qOrig), dynamic: false, idx: i, end: j + 1 });
     qRanges.push([i, j]);
     i = j;
   }
@@ -237,7 +249,7 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
     let obj: string | null = null;
     const nw = /^new\s+([A-Za-z_]\w*)/i.exec(target);
     if (nw) obj = nw[1]; else { const v = /^([A-Za-z_]\w*)/.exec(target); if (v) obj = varType.get(v[1].toLowerCase()) ?? null; }
-    addOp({ kind: 'dml', declared: modeIn(pm[2] ?? ''), write: true, objects: obj ? [obj] : [], inputBound: [], sensitiveFields: sensFields(orig.slice(idx, idx + tail.length + 8)), dynamic: false, idx, end: idx + pm[0].length });
+    addOp({ unresolvedTypes: [], kind: 'dml', declared: modeIn(pm[2] ?? ''), write: true, objects: obj ? [obj] : [], inputBound: [], sensitiveFields: sensFields(orig.slice(idx, idx + tail.length + 8)), dynamic: false, idx, end: idx + pm[0].length });
   }
 
   // Database.* calls
@@ -260,7 +272,7 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
       const first = /^\(\s*(?:new\s+)?([A-Za-z_]\w*)/.exec(argsCode);
       if (first) { const fv = first[1]; objs = [/^new/i.test(argsCode.slice(1).trim()) ? fv : (varType.get(fv.toLowerCase()) ?? '')].filter(Boolean); }
     }
-    addOp({ kind: 'database', declared: modeIn(argsCode + argsOrig), write: !isRead, objects: objs, inputBound: isRead ? boundNames(argsOrig.replace(/'[^']*'/g, (s) => s)) : [], sensitiveFields: sensFields(argsOrig), dynamic, idx: pm.index, end: j + 1 });
+    addOp({ unresolvedTypes: [], kind: 'database', declared: modeIn(argsCode + argsOrig), write: !isRead, objects: objs, inputBound: isRead ? boundNames(argsOrig.replace(/'[^']*'/g, (s) => s)) : [], sensitiveFields: sensFields(argsOrig), dynamic, idx: pm.index, end: j + 1 });
   }
   ops.sort((a, b) => a.line - b.line);
 
@@ -281,6 +293,10 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
   const fnOrig = /Type\s*\.\s*forName\s*\(\s*(?:'([\w.]+)'|([^)]*))\)/gi;
   while ((fm = fnOrig.exec(orig))) { if (fm[1]) { refs.set(fm[1].split('.').pop()!, 'dynamic'); } else dynamicTypeRefs.push('Type.forName(' + (fm[2] ?? '').trim().slice(0, 40) + ')'); }
   void fn;
+  // A variable, parameter or catch name that equals a class name is not a reference to that class.
+  const declared = new Set<string>([...varType.keys(), ...inputNames]);
+  for (const cm of code.matchAll(/\bcatch\s*\(\s*[\w.]+\s+(\w+)\s*\)/gi)) declared.add(cm[1].toLowerCase());
+  for (const [n, k] of [...refs]) if (k !== 'new' && k !== 'dynamic' && declared.has(n.toLowerCase())) refs.delete(n);
   const selfLow = clsName.toLowerCase();
   const refList = [...refs.entries()].filter(([n]) => n.toLowerCase() !== selfLow && !own.has(n.toLowerCase())).map(([n, kind]) => ({ name: n, kind }));
   // Outer.Inner style: 'Outer.Inner.method' gives Outer through the static pattern already

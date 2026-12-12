@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { parseApex, sanitize, scanFiles } from '../src/core/index';
+import { formatTable, parseApex, sanitize, scanFiles } from '../src/core/index';
 import type { SourceFile } from '../src/core/index';
 
 function load(dir: string, out: SourceFile[] = []): SourceFile[] {
@@ -19,8 +19,8 @@ describe('fake org, agent metadata only', () => {
   const f = byName(r);
 
   it('reports coverage and follows the call graph from agent actions and flows', () => {
-    expect(r.coverage.apexFiles).toBe(10);
-    expect(r.coverage.apexMetaFound).toBe(10);
+    expect(r.coverage.apexFiles).toBe(12);
+    expect(r.coverage.apexMetaFound).toBe(12);
     expect(r.coverage.genAiFunctions).toBe(5);
     expect(Object.keys(f).sort()).toEqual(['AccountAction', 'AccountRepo', 'AccountService', 'CaseSummaryAction', 'ContactFinder', 'CustomerLookupAction', 'OpportunityReader']);
     expect(f.UnreachableReport).toBeUndefined();
@@ -70,9 +70,39 @@ describe('--entry flags', () => {
   it('invocable mode finds classes with no agent metadata at all', () => {
     const apexOnly = files.filter((x) => /\.cls(-meta\.xml)?$/.test(x.path));
     const r = scanFiles(apexOnly, { entry: ['invocable'] });
-    expect(r.entries.length).toBe(4);
+    expect(r.entries.length).toBe(5);
     expect(r.warnings.join(' ')).not.toMatch(/No entry points/);
     expect(scanFiles(apexOnly).warnings.join(' ')).toMatch(/No entry points/);
+  });
+});
+
+describe('agent type and noise', () => {
+  it('reads the service agent and its bot user from the Bot metadata', () => {
+    const r = scanFiles(files);
+    expect(r.agents).toEqual([{ name: 'Service_Agent', label: 'Service Agent', type: 'service', botUser: 'svc-agent@example.com', agentType: 'EinsteinServiceAgent' }]);
+    expect(formatTable(r)).toMatch(/Agent Service Agent, service agent, runs as svc-agent@example.com/);
+  });
+  it('matches an Agent Script file to its bot and honours --agent-type', () => {
+    const bot = `<Bot xmlns="x"><agentType>EinsteinServiceAgent</agentType><botUser>u@x.test</botUser><label>B</label></Bot>`;
+    const cls = `public without sharing class H { public static void go(){ insert new Case(); } }`;
+    const meta = `<ApexClass><apiVersion>62.0</apiVersion></ApexClass>`;
+    const base = [{ path: 'bots/B.bot-meta.xml', content: bot }, { path: 'a/B.agent', content: 'target: "apex://H"' }, { path: 'H.cls', content: cls }, { path: 'H.cls-meta.xml', content: meta }];
+    expect(scanFiles(base).findings[0].entryKinds).toEqual(['agent-service']);
+    expect(scanFiles(base, { agentType: 'employee' }).findings[0].entryKinds).toEqual(['agent-employee']);
+    expect(['high', 'critical']).toContain(scanFiles(base).findings[0].level);
+  });
+  it('reads local actions inside a GenAiPlannerBundle (current retrieve format)', () => {
+    const bundle = `<GenAiPlannerBundle xmlns="x"><localTopics><localActions><invocationTarget>H</invocationTarget><invocationTargetType>apex</invocationTargetType></localActions></localTopics></GenAiPlannerBundle>`;
+    const bot = `<Bot xmlns="x"><agentType>EinsteinServiceAgent</agentType><label>B</label></Bot>`;
+    const r = scanFiles([{ path: 'genAiPlannerBundles/B_v1/B_v1.genAiPlannerBundle', content: bundle }, { path: 'bots/B.bot-meta.xml', content: bot }, { path: 'H.cls', content: 'public class H {}' }, { path: 'H.cls-meta.xml', content: '<ApexClass><apiVersion>62.0</apiVersion></ApexClass>' }]);
+    expect(r.entries.map((e) => [e.kind, e.target])).toEqual([['agent-service', 'H']]);
+  });
+  it('does not treat a catch variable named like a class as a reference, and keeps unknown types out of objects', () => {
+    const r = scanFiles(files, { entry: ['invocable'] });
+    const f = byName(r);
+    expect(f.e).toBeUndefined();
+    expect(f.AuditLogger.objects).toEqual([]);
+    expect(f.AuditLogger.unresolvedTypes).toContain('LeadConvert');
   });
 });
 

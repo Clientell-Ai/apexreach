@@ -1,11 +1,20 @@
 import { parseApex, isSensitiveObject } from './apex';
 import { arr, parseXml, str } from './xml';
-import type { ApexClass, EntryKind, EntryPoint, Finding, Level, Report, ScanOptions, SourceFile } from './types';
+import type { AgentInfo, ApexClass, EntryKind, EntryPoint, Finding, Level, Report, ScanOptions, SourceFile } from './types';
 
 export const VERSION = '0.1.0';
 
 const base = (p: string) => p.replace(/\\/g, '/').split('/').pop() ?? p;
 const nameOf = (p: string, suffix: RegExp) => base(p).replace(suffix, '');
+
+function collectTargets(node: any, out: { type: string; target: string }[] = []): { type: string; target: string }[] {
+  if (Array.isArray(node)) { for (const x of node) collectTargets(x, out); return out; }
+  if (node && typeof node === 'object') {
+    if (node.invocationTarget !== undefined && node.invocationTargetType !== undefined) out.push({ type: str(node.invocationTargetType).toLowerCase(), target: str(node.invocationTarget) });
+    for (const v of Object.values(node)) collectTargets(v, out);
+  }
+  return out;
+}
 
 interface FlowInfo { name: string; apexActions: string[]; subflows: string[]; runMode: string }
 
@@ -45,17 +54,17 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
       continue;
     }
     const kind =
-      /\.genAiFunction-meta\.xml$/i.test(p) ? 'genAiFunction' :
-      /\.genAiPlugin-meta\.xml$/i.test(p) ? 'genAiPlugin' :
-      /\.genAiPlannerBundle-meta\.xml$/i.test(p) ? 'genAiPlannerBundle' :
-      /\.bot-meta\.xml$/i.test(p) ? 'bot' :
-      /\.genAiPromptTemplate-meta\.xml$/i.test(p) ? 'promptTemplate' :
+      /\.genAiFunction(-meta\.xml)?$/i.test(p) ? 'genAiFunction' :
+      /\.genAiPlugin(-meta\.xml)?$/i.test(p) ? 'genAiPlugin' :
+      /\.genAiPlannerBundle(-meta\.xml)?$/i.test(p) ? 'genAiPlannerBundle' :
+      /\.bot(-meta\.xml)?$/i.test(p) ? 'bot' :
+      /\.genAiPromptTemplate(-meta\.xml)?$/i.test(p) ? 'promptTemplate' :
       /(\.agent|\.aiAuthoringBundle-meta\.xml|\.aiAgentDefinition-meta\.xml|\.aiAgentDefinitionVersion-meta\.xml)$/i.test(p) ? 'agentScript' :
       /\.flow-meta\.xml$/i.test(p) ? 'flow' : '';
     if (!kind) continue;
     if (kind === 'agentScript') { agentScripts.push(f); continue; }
     cov.xmlFiles++;
-    if (kind === 'promptTemplate') { templates.set(nameOf(p, /\.genAiPromptTemplate-meta\.xml$/i).toLowerCase(), [...f.content.matchAll(/apex:\/\/([A-Za-z_]\w*)/g)].map((m) => m[1])); cov.xmlParsed++; continue; }
+    if (kind === 'promptTemplate') { templates.set(nameOf(p, /\.genAiPromptTemplate(-meta\.xml)?$/i).toLowerCase(), [...f.content.matchAll(/apex:\/\/([A-Za-z_]\w*)/g)].map((m) => m[1])); cov.xmlParsed++; continue; }
     const d = parseXml(f.content);
     if (!d) { cov.xmlFailed++; warnings.push(`Could not parse XML: ${p}`); continue; }
     cov.xmlParsed++;
@@ -77,10 +86,11 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
 
   // Metadata
   const flows = new Map<string, FlowInfo>();
-  const functions: { name: string; type: string; target: string }[] = [];
+  const functions: { name: string; type: string; target: string; planner?: string }[] = [];
   const pluginFns = new Map<string, string[]>(); // plugin -> function names
   const plannerLinks = new Map<string, { plugins: string[]; fns: string[] }>();
   const bots: { name: string; type: string; planners: string[] }[] = [];
+  const agents: AgentInfo[] = [];
 
   for (const { f, kind, doc } of xml) {
     const p = f.path;
@@ -97,15 +107,17 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
     } else if (kind === 'genAiFunction') {
       cov.genAiFunctions++;
       const r = doc.GenAiFunction ?? {};
-      functions.push({ name: nameOf(p, /\.genAiFunction-meta\.xml$/i), type: str(r.invocationTargetType).toLowerCase(), target: str(r.invocationTarget) });
+      functions.push({ name: nameOf(p, /\.genAiFunction(-meta\.xml)?$/i), type: str(r.invocationTargetType).toLowerCase(), target: str(r.invocationTarget) });
     } else if (kind === 'genAiPlugin') {
       cov.genAiPlugins++;
       const r = doc.GenAiPlugin ?? {};
-      pluginFns.set(nameOf(p, /\.genAiPlugin-meta\.xml$/i).toLowerCase(), arr(r.genAiFunctions).map((x: any) => str(x.functionName)).filter(Boolean));
+      pluginFns.set(nameOf(p, /\.genAiPlugin(-meta\.xml)?$/i).toLowerCase(), arr(r.genAiFunctions).map((x: any) => str(x.functionName)).filter(Boolean));
     } else if (kind === 'genAiPlannerBundle') {
       cov.genAiPlannerBundles++;
       const r = doc.GenAiPlannerBundle ?? {};
-      plannerLinks.set(nameOf(p, /\.genAiPlannerBundle-meta\.xml$/i).toLowerCase(), {
+      const pbName = nameOf(p, /\.genAiPlannerBundle(-meta\.xml)?$/i);
+      for (const t of collectTargets(r)) functions.push({ name: `${pbName}`, type: t.type, target: t.target, planner: pbName });
+      plannerLinks.set(pbName.toLowerCase(), {
         plugins: arr(r.genAiPlugins).map((x: any) => str(x.genAiPluginName)).filter(Boolean),
         fns: arr(r.genAiFunctions).map((x: any) => str(x.functionName)).filter(Boolean)
       });
@@ -113,7 +125,11 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
       cov.bots++;
       const r = doc.Bot ?? {};
       const planners = arr(r.botVersions).flatMap((v: any) => arr(v.conversationDefinitionPlanners).map((c: any) => str(c.genAiPlannerName))).filter(Boolean);
-      bots.push({ name: nameOf(p, /\.bot-meta\.xml$/i), type: str(r.type), planners });
+      const botName = nameOf(p, /\.bot(-meta\.xml)?$/i);
+      const agentType = str(r.agentType);
+      const t = /service/i.test(agentType) || /external/i.test(str(r.type)) ? 'service' : /employee|internal/i.test(agentType + str(r.type)) ? 'employee' : 'unknown';
+      agents.push({ name: botName, label: str(r.label) || botName, type: t, botUser: str(r.botUser), agentType: agentType || str(r.type) });
+      bots.push({ name: botName, type: t === 'service' ? 'ExternalCopilot' : t === 'employee' ? 'InternalCopilot' : str(r.type), planners });
     }
   }
 
@@ -124,9 +140,12 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
     const t: EntryKind = /external/i.test(b.type) ? 'agent-service' : /internal/i.test(b.type) ? 'agent-employee' : 'agent-unknown';
     for (const pl of b.planners) plannerType.set(pl.toLowerCase(), t);
   }
-  const defType: EntryKind = agentDefault === 'service' ? 'agent-service' : agentDefault === 'employee' ? 'agent-employee' : 'agent-unknown';
+  const botTypes = new Set(agents.map((a) => a.type).filter((t) => t !== 'unknown'));
+  const treeType: EntryKind | null = botTypes.size === 1 ? (botTypes.has('service') ? 'agent-service' : 'agent-employee') : null;
+  const forced: EntryKind | null = agentDefault === 'service' ? 'agent-service' : agentDefault === 'employee' ? 'agent-employee' : null;
+  const defType: EntryKind = forced ?? treeType ?? 'agent-unknown';
   for (const [pl, link] of plannerLinks) {
-    const t = plannerType.get(pl) ?? defType;
+    const t = forced ?? plannerType.get(pl) ?? defType;
     for (const fn of link.fns) fnAgentType.set(fn.toLowerCase(), t);
     for (const pg of link.plugins) for (const fn of pluginFns.get(pg.toLowerCase()) ?? []) fnAgentType.set(fn.toLowerCase(), t);
   }
@@ -148,19 +167,21 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
   };
 
   for (const fn of functions) {
-    const t = fnAgentType.get(fn.name.toLowerCase()) ?? defType;
+    const botByPlanner = fn.planner ? agents.find((a) => a.name.toLowerCase() === fn.planner!.toLowerCase().replace(/_v\d+$/, '')) : undefined;
+    const botT: EntryKind | null = botByPlanner && botByPlanner.type !== 'unknown' ? (botByPlanner.type === 'service' ? 'agent-service' : 'agent-employee') : null;
+    const t = forced ?? botT ?? plannerType.get((fn.planner ?? '').toLowerCase()) ?? fnAgentType.get(fn.name.toLowerCase()) ?? defType;
     if (fn.type === 'apex') {
-      addEntry({ kind: t, source: `GenAiFunction:${fn.name}`, target: fn.target, via: [] });
+      addEntry({ kind: t, source: `${fn.planner ? 'GenAiPlannerBundle' : 'GenAiFunction'}:${fn.name}`, target: fn.target, via: [] });
     } else if (fn.type === 'flow') {
       const hits = flowApex(fn.target);
-      if (!flows.has(fn.target.toLowerCase())) unresolved.push({ source: `GenAiFunction:${fn.name}`, target: fn.target, reason: 'Flow not in the source tree' });
-      for (const h of hits) addEntry({ kind: t, source: `GenAiFunction:${fn.name}`, target: h.cls, via: h.via });
+      if (!flows.has(fn.target.toLowerCase())) unresolved.push({ source: `${fn.planner ? 'GenAiPlannerBundle' : 'GenAiFunction'}:${fn.name}`, target: fn.target, reason: 'Flow not in the source tree' });
+      for (const h of hits) addEntry({ kind: t, source: `${fn.planner ? 'GenAiPlannerBundle' : 'GenAiFunction'}:${fn.name}`, target: h.cls, via: h.via });
     } else if (fn.type === 'generatepromptresponse') {
       const cl = templates.get(fn.target.toLowerCase());
-      if (!cl) unresolved.push({ source: `GenAiFunction:${fn.name}`, target: fn.target, reason: 'Prompt template not in the source tree (retrieve GenAiPromptTemplate). It can ground on Apex' });
-      else for (const c of cl) addEntry({ kind: t, source: `GenAiFunction:${fn.name} > prompt:${fn.target}`, target: c, via: [`prompt:${fn.target}`] });
+      if (!cl) unresolved.push({ source: `${fn.planner ? 'GenAiPlannerBundle' : 'GenAiFunction'}:${fn.name}`, target: fn.target, reason: 'Prompt template not in the source tree (retrieve GenAiPromptTemplate). It can ground on Apex' });
+      else for (const c of cl) addEntry({ kind: t, source: `${fn.planner ? 'GenAiPlannerBundle' : 'GenAiFunction'}:${fn.name} > prompt:${fn.target}`, target: c, via: [`prompt:${fn.target}`] });
     } else {
-      unresolved.push({ source: `GenAiFunction:${fn.name}`, target: fn.target, reason: `invocationTargetType "${fn.type || 'empty'}" has no Apex to follow` });
+      unresolved.push({ source: `${fn.planner ? 'GenAiPlannerBundle' : 'GenAiFunction'}:${fn.name}`, target: fn.target, reason: `invocationTargetType "${fn.type || 'empty'}" has no Apex to follow` });
     }
   }
 
@@ -168,7 +189,8 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
   for (const f of agentScripts) {
     cov.xmlFiles++; cov.xmlParsed++;
     const nm = f.path.replace(/\\/g, '/').split('/').pop()!.split('.')[0];
-    const t: EntryKind = /employee/i.test(f.content) ? 'agent-employee' : /service/i.test(f.content) ? 'agent-service' : defType;
+    const bot = agents.find((a) => a.name.toLowerCase() === nm.toLowerCase());
+    const t: EntryKind = forced ? forced : bot && bot.type !== 'unknown' ? (bot.type === 'service' ? 'agent-service' : 'agent-employee') : /EmployeeAgent/i.test(f.content) ? 'agent-employee' : /ServiceAgent/i.test(f.content) ? 'agent-service' : defType;
     for (const m of f.content.matchAll(/apex:\/\/([A-Za-z_]\w*)/g)) addEntry({ kind: t, source: `agent:${nm}`, target: m[1], via: [] });
     for (const m of f.content.matchAll(/flow:\/\/([A-Za-z_]\w*)/g)) for (const h of flowApex(m[1])) addEntry({ kind: t, source: `agent:${nm}`, target: h.cls, via: h.via });
   }
@@ -182,7 +204,10 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
 
   // resolve targets (a GenAiFunction target for apex may be "Class" or "Class.method")
   const resolved: (EntryPoint & { cls: ApexClass })[] = [];
+  const seenEntry = new Set<string>();
   for (const e of entries) {
+    const ek = `${e.kind}|${e.target.toLowerCase()}|${e.via.join('>')}`;
+    if (seenEntry.has(ek)) continue; seenEntry.add(ek);
     const nm = e.target.split('.')[0].toLowerCase();
     const c = classes.get(nm);
     if (!c) { unresolved.push({ source: e.source, target: e.target, reason: 'Apex class not in the source tree' }); continue; }
@@ -292,7 +317,7 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
   findings.sort((a, b) => b.score - a.score || a.class.localeCompare(b.class));
   cov.findings = findings.length;
 
-  return { tool: 'apexreach', version: VERSION, entryModes, agentTypeDefault: agentDefault, coverage: cov, entries: resolved.map(({ cls: _c, ...e }) => e), unresolvedEntries: unresolved, findings, warnings, limits: LIMITS };
+  return { tool: 'apexreach', version: VERSION, entryModes, agentTypeDefault: agentDefault, agents, coverage: cov, entries: resolved.map(({ cls: _c, ...e }) => e), unresolvedEntries: unresolved, findings, warnings, limits: LIMITS };
 }
 
 const levelOf = (n: number): Level => n >= 75 ? 'critical' : n >= 55 ? 'high' : n >= 35 ? 'medium' : n >= 15 ? 'low' : 'info';
@@ -373,7 +398,7 @@ function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDyna
 
   return {
     class: c.name, file: c.file, apiVersion: v, score: s, level, entryKinds: kinds, path: r.path,
-    sharingDeclared: c.sharing, sharingEffective: sharing, dbMode, effective, hasDml, objects, sensitive, inputBound, reasons, issues,
+    sharingDeclared: c.sharing, sharingEffective: sharing, dbMode, effective, hasDml, objects, unresolvedTypes: [...new Set(ops.flatMap((o) => o.unresolvedTypes))], sensitive, inputBound, reasons, issues,
     fix: fixes.join(' '), limits: [],
     ops: ops.map((o) => ({ line: o.line, kind: o.kind + (o.write ? ' (write)' : ''), declared: o.declared, effective: o.effective, objects: o.objects, text: o.text }))
   };
