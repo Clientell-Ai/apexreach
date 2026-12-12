@@ -1,6 +1,6 @@
-import { parseApex, isSensitiveObject } from './apex';
+import { parseApex, isSensitiveObject, sanitize } from './apex';
 import { arr, parseXml, str } from './xml';
-import type { AgentInfo, ApexClass, EntryKind, EntryPoint, Finding, Level, Report, ScanOptions, SourceFile } from './types';
+import type { AgentInfo, TriggerInfo, ApexClass, EntryKind, EntryPoint, Finding, Level, Report, ScanOptions, SourceFile } from './types';
 
 export const VERSION = '0.1.0';
 
@@ -21,11 +21,11 @@ interface FlowInfo { name: string; apexActions: string[]; subflows: string[]; ru
 const LIMITS = [
   'Dynamic Apex (Type.forName with a computed name, reflection) is not followed. Classes reached only that way do not show up.',
   'Interface calls: every implementation of a reached interface or virtual class is treated as reachable. This can list classes the agent never runs.',
-  'Triggers are not entry points and are not followed. Salesforce pages disagree on how they run at API 67 (UNVERIFIED), so apexreach makes no claim. A reached class that does DML can fire one.',
+  'Triggers are listed, not followed. A trigger below API 67 runs in system mode even when the action that fired it is in user mode, so apexreach lists every such trigger on an object that reached code writes. Handler classes called from a trigger are not followed.',
   'The parser reads text, not the full Apex grammar. Rare syntax can hide a query or a call. A class with no meta file is read as an old API version.',
-  'Agent Script (.agent) and API 68 AiAgentDefinition files are read as text for apex:// and flow:// targets. Their exact format is UNVERIFIED.',
-  'Which user runs the code is not read from metadata. Service agents run as the agent user, employee agents as the signed-in user. Check the permission sets of that user in the org.',
-  'Sharing for an inner class with no keyword is read as the outer class keyword. This is UNVERIFIED in Salesforce documentation.',
+  'Agent Script (.agent) and API 68 AiAgentDefinition files are read as text for apex:// and flow:// targets. The file format is not yet confirmed in Salesforce docs.',
+  'apexreach reads the bot user name from Bot metadata. It does not read that user\'s permissions. Check the permission sets of the bot user in the org. Employee agents run as the signed-in user.',
+  'An inner class with no keyword follows its own rules (API 67 and later: with sharing; older: the caller). It does not take the outer class keyword.',
   'Managed package classes are not in a source tree, so calls into them are not followed.'
 ];
 
@@ -33,9 +33,11 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
   const warnings: string[] = [];
   const entryModes = options.entry ?? [];
   const agentDefault = options.agentType ?? 'unknown';
-  const cov = { apexFiles: 0, apexParsed: 0, apexMetaFound: 0, apexMetaMissing: 0, xmlFiles: 0, xmlParsed: 0, xmlFailed: 0, genAiFunctions: 0, genAiPlugins: 0, genAiPlannerBundles: 0, bots: 0, flows: 0, entryPoints: 0, entriesUnresolved: 0, reachable: 0, findings: 0 };
+  const cov = { apexFiles: 0, apexParsed: 0, apexMetaFound: 0, apexMetaMissing: 0, xmlFiles: 0, xmlParsed: 0, xmlFailed: 0, genAiFunctions: 0, genAiPlugins: 0, genAiPlannerBundles: 0, bots: 0, flows: 0, entryPoints: 0, entriesUnresolved: 0, reachable: 0, findings: 0, triggers: 0 };
 
   const metaVersion = new Map<string, number | null>();
+  const trigFiles: SourceFile[] = [];
+  const trigVersion = new Map<string, number | null>();
   const clsFiles: SourceFile[] = [];
   const xml: { f: SourceFile; kind: string; doc: any }[] = [];
   const templates = new Map<string, string[]>();
@@ -44,6 +46,7 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
   for (const f of files) {
     const p = f.path.replace(/\\/g, '/');
     if (/\.cls$/i.test(p)) { clsFiles.push(f); continue; }
+    if (/\.trigger$/i.test(p)) { trigFiles.push(f); continue; }
     if (/\.cls-meta\.xml$/i.test(p)) {
       cov.xmlFiles++;
       const d = parseXml(f.content);
@@ -51,6 +54,15 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
       cov.xmlParsed++;
       const v = parseFloat(str(d.ApexClass?.apiVersion));
       metaVersion.set(nameOf(p, /\.cls-meta\.xml$/i).toLowerCase(), Number.isFinite(v) ? v : null);
+      continue;
+    }
+    if (/\.trigger-meta\.xml$/i.test(p)) {
+      cov.xmlFiles++;
+      const d = parseXml(f.content);
+      if (!d) { cov.xmlFailed++; continue; }
+      cov.xmlParsed++;
+      const v = parseFloat(str(d.ApexTrigger?.apiVersion));
+      trigVersion.set(nameOf(p, /\.trigger-meta\.xml$/i).toLowerCase(), Number.isFinite(v) ? v : null);
       continue;
     }
     const kind =
@@ -185,7 +197,7 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
     }
   }
 
-  // Agent Script and API 68 agent definitions: format UNVERIFIED, so read apex:// and flow:// targets from the text
+  // Agent Script and API 68 agent definitions: format not yet confirmed, so read apex:// and flow:// targets from the text
   for (const f of agentScripts) {
     cov.xmlFiles++; cov.xmlParsed++;
     const nm = f.path.replace(/\\/g, '/').split('/').pop()!.split('.')[0];
@@ -215,6 +227,7 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
   }
   cov.entryPoints = resolved.length;
   cov.entriesUnresolved = unresolved.length;
+  if (!entries.some((e) => e.kind.startsWith('agent-')) && !entryModes.length) warnings.push('No agent metadata found. Re-run with --entry invocable,rest to scan the classes that agents or APIs can call.');
   if (!entries.length) warnings.push('No entry points found. Retrieve GenAiFunction, GenAiPlugin, GenAiPlannerBundle and Flow metadata, or pass --entry invocable,rest,aura.');
 
   // call graph: class -> edges
@@ -314,16 +327,48 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
     const f = score(c, r, eff.get(key) ?? 'unknown');
     findings.push(f);
   }
+  // Triggers: parsed here, listed when below API 67 and on an object that reached code writes.
+  const triggers: TriggerInfo[] = [];
+  for (const f of trigFiles) {
+    const nm = nameOf(f.path, /\.trigger$/i);
+    const m = /trigger\s+(\w+)\s+on\s+(\w+)/i.exec(sanitize(f.content));
+    if (!m) { warnings.push(`Could not read trigger header: ${f.path}`); continue; }
+    triggers.push({ name: m[1] || nm, object: m[2], apiVersion: trigVersion.get(nm.toLowerCase()) ?? null, file: f.path });
+  }
+  cov.triggers = triggers.length;
+  const writers = new Map<string, Finding[]>();
+  for (const fd of findings) for (const o of fd.ops) if (o.kind.includes('(write)')) for (const ob of o.objects) { const k = ob.toLowerCase(); (writers.get(k) ?? writers.set(k, []).get(k)!).push(fd); }
+  for (const t of triggers) {
+    const ws = writers.get(t.object.toLowerCase());
+    if (!ws) continue;
+    const v = t.apiVersion;
+    const old = v === null || v < 67;
+    const wf = ws[0];
+    const kinds = [...new Set(ws.flatMap((w) => w.entryKinds))];
+    const svc = kinds.includes('agent-service');
+    const sc = old ? (svc ? 60 : 45) : 5;
+    findings.push({
+      class: t.name + ' (trigger)', file: t.file, apiVersion: v, score: sc, level: levelOf(sc), entryKinds: kinds, path: [...wf.path, t.name],
+      sharingDeclared: 'omitted', sharingEffective: old ? 'without' : 'unknown', dbMode: old ? 'system' : 'none', effective: old ? 'trigger below API 67: system mode' : 'trigger at API 67 or later: user mode',
+      hasDml: true, objects: [t.object], unresolvedTypes: [], sensitive: [], inputBound: [],
+      reasons: old ? [`Trigger on ${t.object} runs in system mode (API ${v ?? 'unknown'}). It escalates a user-mode action: ${ws.map((w) => w.class).join(', ')} write${ws.length > 1 ? '' : 's'} ${t.object}.`] : [`Trigger on ${t.object} at API ${v}: statements run in user mode. Plain SOQL and DML are limited by the running user. WITH SYSTEM_MODE in the trigger would bypass.`],
+      issues: v === null ? ['No API version found for this trigger. Treated as below 67.'] : [],
+      fix: old ? `Raise the trigger API version to 67 and re-test, or keep it and write down that it runs in system mode. Check what it reads and writes on ${t.object}.` : 'No change needed. Check that the running user has access to what the trigger reads and writes.',
+      limits: [], ops: []
+    });
+  }
   findings.sort((a, b) => b.score - a.score || a.class.localeCompare(b.class));
-  cov.findings = findings.length;
+  
 
+  cov.findings = findings.length;
   return { tool: 'apexreach', version: VERSION, entryModes, agentTypeDefault: agentDefault, agents, coverage: cov, entries: resolved.map(({ cls: _c, ...e }) => e), unresolvedEntries: unresolved, findings, warnings, limits: LIMITS };
 }
 
 const levelOf = (n: number): Level => n >= 75 ? 'critical' : n >= 55 ? 'high' : n >= 35 ? 'medium' : n >= 15 ? 'low' : 'info';
 export const LEVELS: Level[] = ['info', 'low', 'medium', 'high', 'critical'];
 
-function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDynamic: boolean }, sharing: 'with' | 'without' | 'unknown'): Finding {
+function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDynamic: boolean }, sharingIn: 'with' | 'without' | 'unknown'): Finding {
+  let sharing: 'with' | 'without' | 'unknown' = sharingIn;
   const reasons: string[] = [];
   const issues: string[] = [];
   const kinds = [...r.kinds];
@@ -336,6 +381,8 @@ function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDyna
   reasons.push(top === 'agent-service' ? 'Reachable from a service agent (runs as the agent user for every customer)' : top === 'agent-employee' ? 'Reachable from an employee agent (runs as the signed-in user)' : top === 'agent-unknown' ? 'Reachable from an agent of unknown type (pass --agent-type to set it)' : `Reachable through ${top === 'rest' ? '@RestResource' : top === 'aura' ? '@AuraEnabled' : '@InvocableMethod'}`);
   if (r.path.length > 3) s -= 3;
 
+  const innerWithout = c.ops.filter((o) => o.inClass !== c.name && c.innerSharing[o.inClass] === 'without' && o.effective === 'system');
+  if (sharing === 'with' && innerWithout.length) { sharing = 'without'; reasons.push(`Inner class ${innerWithout[0].inClass} is without sharing and runs system-mode statements`); }
   const sysOpsEarly = c.ops.some((o) => o.effective === 'system');
   const sharingMatters = sharing === 'without' && (!v67 || sysOpsEarly);
   if (sharing === 'without' && !sharingMatters) reasons.push('Without sharing, but at API 67 plain statements run in user mode, so the keyword does not bypass sharing');

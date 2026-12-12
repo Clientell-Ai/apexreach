@@ -22,7 +22,7 @@ describe('fake org, agent metadata only', () => {
     expect(r.coverage.apexFiles).toBe(12);
     expect(r.coverage.apexMetaFound).toBe(12);
     expect(r.coverage.genAiFunctions).toBe(5);
-    expect(Object.keys(f).sort()).toEqual(['AccountAction', 'AccountRepo', 'AccountService', 'CaseSummaryAction', 'ContactFinder', 'CustomerLookupAction', 'OpportunityReader']);
+    expect(Object.keys(f).sort()).toEqual(['AccountAction', 'AccountRepo', 'AccountService', 'AccountTrigger (trigger)', 'CaseSummaryAction', 'ContactFinder', 'CustomerLookupAction', 'OpportunityReader']);
     expect(f.UnreachableReport).toBeUndefined();
     expect(f.OrderStatusRest).toBeUndefined();
     expect(r.unresolvedEntries.map((u) => u.target)).toEqual(['Digest_Prompt']);
@@ -71,8 +71,8 @@ describe('--entry flags', () => {
     const apexOnly = files.filter((x) => /\.cls(-meta\.xml)?$/.test(x.path));
     const r = scanFiles(apexOnly, { entry: ['invocable'] });
     expect(r.entries.length).toBe(5);
-    expect(r.warnings.join(' ')).not.toMatch(/No entry points/);
-    expect(scanFiles(apexOnly).warnings.join(' ')).toMatch(/No entry points/);
+    expect(r.warnings.join(' ')).not.toMatch(/No agent metadata found. Re-run with --entry invocable,rest/);
+    expect(scanFiles(apexOnly).warnings.join(' ')).toMatch(/No agent metadata found. Re-run with --entry invocable,rest/);
   });
 });
 
@@ -103,6 +103,29 @@ describe('agent type and noise', () => {
     expect(f.e).toBeUndefined();
     expect(f.AuditLogger.objects).toEqual([]);
     expect(f.AuditLogger.unresolvedTypes).toContain('LeadConvert');
+  });
+});
+
+describe('triggers and inner classes', () => {
+  it('lists a trigger below API 67 on an object that reached code writes, and only notes a v67 one', () => {
+    const f = byName(scanFiles(files));
+    const t = f['AccountTrigger (trigger)'];
+    expect(t.level === 'high' || t.level === 'medium').toBe(true);
+    expect(t.reasons.join(' ')).toMatch(/escalates a user-mode action/);
+    expect(t.entryKinds).toEqual(['agent-service']);
+    const v67 = files.map((x) => x.path.endsWith('AccountTrigger.trigger-meta.xml') ? { ...x, content: x.content.replace('62.0', '67.0') } : x);
+    expect(byName(scanFiles(v67))['AccountTrigger (trigger)'].level).toBe('info');
+    const noWriter = files.filter((x) => !/AccountService/.test(x.path));
+    expect(byName(scanFiles(noWriter))['AccountTrigger (trigger)']).toBeUndefined();
+  });
+  it('does not give an inner class its outer keyword', () => {
+    const c = parseApex('O.cls', 'O', 'public with sharing class O { class I { void f(){ List<Account> a = [SELECT Id FROM Account]; } } public without sharing class W {} }', 62, true);
+    expect(c.innerSharing).toEqual({ I: 'omitted', W: 'without' });
+  });
+  it('flags a system-mode query in an inner without sharing class of a with sharing class', () => {
+    const src = 'public with sharing class O { @InvocableMethod public static void r(List<String> x){} without sharing class W { void f(){ List<Account> a = [SELECT Id FROM Account]; } } }';
+    const r = scanFiles([{ path: 'O.cls', content: src }, { path: 'O.cls-meta.xml', content: '<ApexClass><apiVersion>62.0</apiVersion></ApexClass>' }], { entry: ['invocable'] });
+    expect(r.findings[0].sharingEffective).toBe('without');
   });
 });
 

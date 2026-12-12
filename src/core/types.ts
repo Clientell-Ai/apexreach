@@ -82,6 +82,8 @@ export interface Finding {
 
 export interface AgentInfo { name: string; label: string; type: 'service' | 'employee' | 'unknown'; botUser: string; agentType: string }
 
+export interface TriggerInfo { name: string; object: string; apiVersion: number | null; file: string }
+
 export interface Report {
   tool: 'apexreach';
   version: string;
@@ -92,7 +94,7 @@ export interface Report {
     xmlFiles: number; xmlParsed: number; xmlFailed: number;
     genAiFunctions: number; genAiPlugins: number; genAiPlannerBundles: number; bots: number; flows: number;
     entryPoints: number; entriesUnresolved: number;
-    reachable: number; findings: number;
+    reachable: number; findings: number; triggers: number;
   };
   agents: AgentInfo[];
   entries: EntryPoint[];

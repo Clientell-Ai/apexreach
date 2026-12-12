@@ -6,7 +6,7 @@ import { LEVELS, VERSION, formatMarkdown, formatTable, scanFiles } from '../core
 import type { Level, ScanOptions, SourceFile } from '../core/index';
 
 const SKIP_DIRS = new Set(['node_modules', '.git', '.sfdx', '.sf', 'dist', '.vscode']);
-const WANTED = /\.(cls|cls-meta\.xml|genAiFunction(-meta\.xml)?|genAiPlugin(-meta\.xml)?|genAiPlannerBundle(-meta\.xml)?|bot(-meta\.xml)?|flow-meta\.xml|genAiPromptTemplate(-meta\.xml)?|agent|aiAuthoringBundle-meta\.xml|aiAgentDefinition-meta\.xml|aiAgentDefinitionVersion-meta\.xml)$/i;
+const WANTED = /\.(cls|cls-meta\.xml|trigger|trigger-meta\.xml|genAiFunction(-meta\.xml)?|genAiPlugin(-meta\.xml)?|genAiPlannerBundle(-meta\.xml)?|bot(-meta\.xml)?|flow-meta\.xml|genAiPromptTemplate(-meta\.xml)?|agent|aiAuthoringBundle-meta\.xml|aiAgentDefinition-meta\.xml|aiAgentDefinitionVersion-meta\.xml)$/i;
 
 const HELP = `apexreach ${VERSION}
 Find the Apex classes your Salesforce agents can reach, and which of them run in system mode.
@@ -90,7 +90,7 @@ function retrieve(flags: Record<string, string | boolean>): number {
   const root = typeof flags.out === 'string' ? resolve(flags.out) : mkdtempSync(join(tmpdir(), 'apexreach-'));
   mkdirSync(join(root, 'force-app'), { recursive: true });
   writeFileSync(join(root, 'sfdx-project.json'), JSON.stringify({ packageDirectories: [{ path: 'force-app', default: true }], sourceApiVersion: '67.0' }, null, 2));
-  const types = ['ApexClass', 'GenAiFunction', 'GenAiPlugin', 'GenAiPlannerBundle', 'GenAiPromptTemplate', 'AiAuthoringBundle', 'Bot', 'Flow'];
+  const types = ['ApexClass', 'ApexTrigger', 'GenAiFunction', 'GenAiPlugin', 'GenAiPlannerBundle', 'GenAiPromptTemplate', 'AiAuthoringBundle', 'Bot', 'Flow'];
   const log: string[] = [];
   for (const t of types) {
     const r = sf(['project', 'retrieve', 'start', '--metadata', t, '--target-org', org, '--json'], root);

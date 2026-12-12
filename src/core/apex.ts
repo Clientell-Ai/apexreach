@@ -111,10 +111,8 @@ function innermost(regions: ClassRegion[], idx: number): number {
 }
 
 function effectiveSharingOfRegion(regions: ClassRegion[], i: number): Sharing {
-  // UNVERIFIED in Salesforce docs: an inner class with no keyword is treated as taking its outer class keyword.
-  let r = regions[i];
-  while (r.sharing === 'omitted' && r.parent >= 0) r = regions[r.parent];
-  return r.sharing;
+  // Measured live: an inner class does not take its outer class keyword. It follows its own rules.
+  return regions[i].sharing;
 }
 
 /** Declared mode in the clause following a query or call. */

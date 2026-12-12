@@ -29,7 +29,7 @@ The npm package is not published yet.
 | --- | --- |
 | `GenAiFunction` | `invocationTargetType` `apex` (class), `flow` (follows `actionCalls` of type apex and subflows), `generatePromptResponse` (apex:// grounding in `GenAiPromptTemplate`) |
 | `GenAiPlugin`, `GenAiPlannerBundle`, `Bot` | which functions belong to which agent. `Bot` type `ExternalCopilot` is a service agent, `InternalCopilot` an employee agent. Otherwise the agent type is unknown (use `--agent-type`) |
-| Agent Script `.agent`, `AiAuthoringBundle`, API 68 `AiAgentDefinition` | text search for `apex://` and `flow://` targets. Format UNVERIFIED |
+| Agent Script `.agent`, `AiAuthoringBundle`, API 68 `AiAgentDefinition` | text search for `apex://` and `flow://` targets. File format not yet confirmed in Salesforce docs |
 | `--entry invocable,rest,aura` | every `@InvocableMethod`, `@RestResource`, `@AuraEnabled` class. Use it when agent metadata is not retrieved or other agents call over the API |
 
 ## How the mode is worked out
@@ -55,11 +55,11 @@ The class that holds the statement decides.
 
 - Dynamic Apex (`Type.forName` with a computed name) is not followed. Literal names are.
 - Every implementation of a reached interface or virtual class counts as reachable. That can over-report.
-- Triggers are not followed. Salesforce pages disagree on how triggers run at 67 (UNVERIFIED), so apexreach makes no claim.
+- Triggers are listed, not followed. The trigger's own API version decides: below 67 it runs in system mode and escalates even a user-mode action (measured in a scratch org). apexreach lists every trigger below 67 on an object that reached code writes. At 67 and later it only notes the trigger. Handler classes a trigger calls are not followed.
 - The parser reads text. Rare syntax can hide a statement. Counts of files found, parsed and failed are in every report.
-- Inner class with no keyword is read as its outer class keyword. UNVERIFIED.
-- Which user runs an action is not in metadata. Check the agent user's permission sets in the org.
-- Agent metadata (GenAi types, Bot) is not available in every org. Scratch orgs without Agentforce cannot retrieve it. Use `--entry`.
+- An inner class with no keyword follows its own rules. It does not take the outer class keyword.
+- apexreach reads the bot user name from Bot metadata. It does not read that user's permissions. Check the bot user's permission sets in the org.
+- Agent metadata (GenAi types, Bot) is not available in every org. Scratch orgs without Agentforce cannot retrieve it. When no agent metadata is found, apexreach prints a hint to re-run with `--entry invocable,rest`.
 
 ## Closest tool
 
