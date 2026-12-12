@@ -1,0 +1,33 @@
+{
+  "name": "apexreach",
+  "version": "0.1.0",
+  "description": "Find the Apex classes your Salesforce agents can reach, and which of them run in system mode. Ranked fix list for moving them to user mode.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": { "apexreach": "dist/cli.mjs" },
+  "main": "./dist/browser.mjs",
+  "module": "./dist/browser.mjs",
+  "types": "./dist/browser.d.ts",
+  "exports": {
+    ".": { "types": "./dist/browser.d.ts", "import": "./dist/browser.mjs" },
+    "./browser": { "types": "./dist/browser.d.ts", "import": "./dist/browser.mjs" }
+  },
+  "files": ["dist", "docs", "examples", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md"],
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "build": "tsup && node scripts/bundle-notices.mjs",
+    "notices:generate": "tsup && node scripts/bundle-notices.mjs --write",
+    "lint": "tsc --noEmit && node scripts/check-core-purity.mjs",
+    "test": "vitest run",
+    "prepublishOnly": "npm run lint && npm test && npm run build"
+  },
+  "keywords": ["salesforce", "apex", "agentforce", "sfdx", "user-mode", "with-sharing", "security", "metadata-scanner"],
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "fast-xml-parser": "^5.2.0",
+    "tsup": "^8.5.0",
+    "typescript": "^5.9.0",
+    "vitest": "^4.1.12"
+  },
+  "overrides": { "esbuild": "^0.28.1" }
+}

@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Flow xmlns="http://soap.sforce.com/2006/04/metadata">
+    <apiVersion>62.0</apiVersion>
+    <actionCalls>
+        <name>Call_AccountAction</name>
+        <label>Call AccountAction</label>
+        <locationX>176</locationX>
+        <locationY>158</locationY>
+        <actionName>AccountAction</actionName>
+        <actionType>apex</actionType>
+        <flowTransactionModel>CurrentTransaction</flowTransactionModel>
+        <inputParameters>
+            <name>accountIds</name>
+            <value><elementReference>accountIds</elementReference></value>
+        </inputParameters>
+    </actionCalls>
+    <label>Rename Account Flow</label>
+    <processType>AutoLaunchedFlow</processType>
+    <runInMode>SystemModeWithoutSharing</runInMode>
+    <start>
+        <locationX>50</locationX>
+        <locationY>0</locationY>
+        <connector><targetReference>Call_AccountAction</targetReference></connector>
+    </start>
+    <status>Active</status>
+    <variables>
+        <name>accountIds</name>
+        <dataType>String</dataType>
+        <isCollection>false</isCollection>
+        <isInput>true</isInput>
+        <isOutput>false</isOutput>
+    </variables>
+</Flow>

@@ -1,0 +1,8 @@
+{
+  "orgName": "apexreach live check agentforce",
+  "edition": "Developer",
+  "settings": {
+    "lightningExperienceSettings": { "enableS1DesktopEnabled": true },
+    "einsteinGptSettings": { "enableEinsteinGptPlatform": true }
+  }
+}

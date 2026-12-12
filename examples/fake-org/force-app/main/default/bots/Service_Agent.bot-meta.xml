@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Bot xmlns="http://soap.sforce.com/2006/04/metadata">
+    <label>Service Agent</label>
+    <type>ExternalCopilot</type>
+    <botVersions>
+        <fullName>v1</fullName>
+        <conversationDefinitionPlanners><genAiPlannerName>Service_Planner</genAiPlannerName></conversationDefinitionPlanners>
+    </botVersions>
+</Bot>

@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<GenAiPlugin xmlns="http://soap.sforce.com/2006/04/metadata">
+    <description>Customer service topic</description>
+    <genAiFunctions><functionName>Lookup_Customer</functionName></genAiFunctions>
+    <genAiFunctions><functionName>Summarise_Cases</functionName></genAiFunctions>
+    <genAiFunctions><functionName>Read_Opportunities</functionName></genAiFunctions>
+    <genAiFunctions><functionName>Rename_Account</functionName></genAiFunctions>
+    <genAiFunctions><functionName>Send_Digest</functionName></genAiFunctions>
+    <masterLabel>Service Topic</masterLabel>
+    <pluginType>Topic</pluginType>
+</GenAiPlugin>

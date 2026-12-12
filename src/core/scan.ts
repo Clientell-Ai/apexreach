@@ -1,0 +1,380 @@
+import { parseApex, isSensitiveObject } from './apex';
+import { arr, parseXml, str } from './xml';
+import type { ApexClass, EntryKind, EntryPoint, Finding, Level, Report, ScanOptions, SourceFile } from './types';
+
+export const VERSION = '0.1.0';
+
+const base = (p: string) => p.replace(/\\/g, '/').split('/').pop() ?? p;
+const nameOf = (p: string, suffix: RegExp) => base(p).replace(suffix, '');
+
+interface FlowInfo { name: string; apexActions: string[]; subflows: string[]; runMode: string }
+
+const LIMITS = [
+  'Dynamic Apex (Type.forName with a computed name, reflection) is not followed. Classes reached only that way do not show up.',
+  'Interface calls: every implementation of a reached interface or virtual class is treated as reachable. This can list classes the agent never runs.',
+  'Triggers are not entry points and are not followed. Salesforce pages disagree on how they run at API 67 (UNVERIFIED), so apexreach makes no claim. A reached class that does DML can fire one.',
+  'The parser reads text, not the full Apex grammar. Rare syntax can hide a query or a call. A class with no meta file is read as an old API version.',
+  'Agent Script (.agent) and API 68 AiAgentDefinition files are read as text for apex:// and flow:// targets. Their exact format is UNVERIFIED.',
+  'Which user runs the code is not read from metadata. Service agents run as the agent user, employee agents as the signed-in user. Check the permission sets of that user in the org.',
+  'Sharing for an inner class with no keyword is read as the outer class keyword. This is UNVERIFIED in Salesforce documentation.',
+  'Managed package classes are not in a source tree, so calls into them are not followed.'
+];
+
+export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Report {
+  const warnings: string[] = [];
+  const entryModes = options.entry ?? [];
+  const agentDefault = options.agentType ?? 'unknown';
+  const cov = { apexFiles: 0, apexParsed: 0, apexMetaFound: 0, apexMetaMissing: 0, xmlFiles: 0, xmlParsed: 0, xmlFailed: 0, genAiFunctions: 0, genAiPlugins: 0, genAiPlannerBundles: 0, bots: 0, flows: 0, entryPoints: 0, entriesUnresolved: 0, reachable: 0, findings: 0 };
+
+  const metaVersion = new Map<string, number | null>();
+  const clsFiles: SourceFile[] = [];
+  const xml: { f: SourceFile; kind: string; doc: any }[] = [];
+  const templates = new Map<string, string[]>();
+  const agentScripts: SourceFile[] = [];
+
+  for (const f of files) {
+    const p = f.path.replace(/\\/g, '/');
+    if (/\.cls$/i.test(p)) { clsFiles.push(f); continue; }
+    if (/\.cls-meta\.xml$/i.test(p)) {
+      cov.xmlFiles++;
+      const d = parseXml(f.content);
+      if (!d) { cov.xmlFailed++; metaVersion.set(nameOf(p, /\.cls-meta\.xml$/i).toLowerCase(), null); continue; }
+      cov.xmlParsed++;
+      const v = parseFloat(str(d.ApexClass?.apiVersion));
+      metaVersion.set(nameOf(p, /\.cls-meta\.xml$/i).toLowerCase(), Number.isFinite(v) ? v : null);
+      continue;
+    }
+    const kind =
+      /\.genAiFunction-meta\.xml$/i.test(p) ? 'genAiFunction' :
+      /\.genAiPlugin-meta\.xml$/i.test(p) ? 'genAiPlugin' :
+      /\.genAiPlannerBundle-meta\.xml$/i.test(p) ? 'genAiPlannerBundle' :
+      /\.bot-meta\.xml$/i.test(p) ? 'bot' :
+      /\.genAiPromptTemplate-meta\.xml$/i.test(p) ? 'promptTemplate' :
+      /(\.agent|\.aiAuthoringBundle-meta\.xml|\.aiAgentDefinition-meta\.xml|\.aiAgentDefinitionVersion-meta\.xml)$/i.test(p) ? 'agentScript' :
+      /\.flow-meta\.xml$/i.test(p) ? 'flow' : '';
+    if (!kind) continue;
+    if (kind === 'agentScript') { agentScripts.push(f); continue; }
+    cov.xmlFiles++;
+    if (kind === 'promptTemplate') { templates.set(nameOf(p, /\.genAiPromptTemplate-meta\.xml$/i).toLowerCase(), [...f.content.matchAll(/apex:\/\/([A-Za-z_]\w*)/g)].map((m) => m[1])); cov.xmlParsed++; continue; }
+    const d = parseXml(f.content);
+    if (!d) { cov.xmlFailed++; warnings.push(`Could not parse XML: ${p}`); continue; }
+    cov.xmlParsed++;
+    xml.push({ f, kind, doc: d });
+  }
+
+  // Apex classes
+  const classes = new Map<string, ApexClass>();
+  for (const f of clsFiles) {
+    cov.apexFiles++;
+    const nm = nameOf(f.path, /\.cls$/i);
+    const key = nm.toLowerCase();
+    const hasMeta = metaVersion.has(key);
+    const v = hasMeta ? metaVersion.get(key)! : null;
+    if (hasMeta && v !== null) cov.apexMetaFound++; else { cov.apexMetaMissing++; warnings.push(`No readable API version for ${nm}. Read as an old version (system mode).`); }
+    try { classes.set(key, parseApex(f.path, nm, f.content, v, v !== null)); cov.apexParsed++; }
+    catch (e) { warnings.push(`Could not parse ${f.path}: ${(e as Error).message}`); }
+  }
+
+  // Metadata
+  const flows = new Map<string, FlowInfo>();
+  const functions: { name: string; type: string; target: string }[] = [];
+  const pluginFns = new Map<string, string[]>(); // plugin -> function names
+  const plannerLinks = new Map<string, { plugins: string[]; fns: string[] }>();
+  const bots: { name: string; type: string; planners: string[] }[] = [];
+
+  for (const { f, kind, doc } of xml) {
+    const p = f.path;
+    if (kind === 'flow') {
+      cov.flows++;
+      const r = doc.Flow ?? {};
+      const name = nameOf(p, /\.flow-meta\.xml$/i);
+      flows.set(name.toLowerCase(), {
+        name,
+        apexActions: arr(r.actionCalls).filter((a: any) => str(a.actionType).toLowerCase() === 'apex').map((a: any) => str(a.actionName)).filter(Boolean),
+        subflows: arr(r.subflows).map((s: any) => str(s.flowName)).filter(Boolean),
+        runMode: str(r.runInMode) || 'DefaultMode'
+      });
+    } else if (kind === 'genAiFunction') {
+      cov.genAiFunctions++;
+      const r = doc.GenAiFunction ?? {};
+      functions.push({ name: nameOf(p, /\.genAiFunction-meta\.xml$/i), type: str(r.invocationTargetType).toLowerCase(), target: str(r.invocationTarget) });
+    } else if (kind === 'genAiPlugin') {
+      cov.genAiPlugins++;
+      const r = doc.GenAiPlugin ?? {};
+      pluginFns.set(nameOf(p, /\.genAiPlugin-meta\.xml$/i).toLowerCase(), arr(r.genAiFunctions).map((x: any) => str(x.functionName)).filter(Boolean));
+    } else if (kind === 'genAiPlannerBundle') {
+      cov.genAiPlannerBundles++;
+      const r = doc.GenAiPlannerBundle ?? {};
+      plannerLinks.set(nameOf(p, /\.genAiPlannerBundle-meta\.xml$/i).toLowerCase(), {
+        plugins: arr(r.genAiPlugins).map((x: any) => str(x.genAiPluginName)).filter(Boolean),
+        fns: arr(r.genAiFunctions).map((x: any) => str(x.functionName)).filter(Boolean)
+      });
+    } else if (kind === 'bot') {
+      cov.bots++;
+      const r = doc.Bot ?? {};
+      const planners = arr(r.botVersions).flatMap((v: any) => arr(v.conversationDefinitionPlanners).map((c: any) => str(c.genAiPlannerName))).filter(Boolean);
+      bots.push({ name: nameOf(p, /\.bot-meta\.xml$/i), type: str(r.type), planners });
+    }
+  }
+
+  // Which agent type owns which function (by planner and bot)
+  const fnAgentType = new Map<string, EntryKind>();
+  const plannerType = new Map<string, EntryKind>();
+  for (const b of bots) {
+    const t: EntryKind = /external/i.test(b.type) ? 'agent-service' : /internal/i.test(b.type) ? 'agent-employee' : 'agent-unknown';
+    for (const pl of b.planners) plannerType.set(pl.toLowerCase(), t);
+  }
+  const defType: EntryKind = agentDefault === 'service' ? 'agent-service' : agentDefault === 'employee' ? 'agent-employee' : 'agent-unknown';
+  for (const [pl, link] of plannerLinks) {
+    const t = plannerType.get(pl) ?? defType;
+    for (const fn of link.fns) fnAgentType.set(fn.toLowerCase(), t);
+    for (const pg of link.plugins) for (const fn of pluginFns.get(pg.toLowerCase()) ?? []) fnAgentType.set(fn.toLowerCase(), t);
+  }
+
+  const entries: EntryPoint[] = [];
+  const unresolved: Report['unresolvedEntries'] = [];
+  const addEntry = (e: EntryPoint) => entries.push(e);
+
+  // flow reachability: flow name -> apex classes (follows subflows)
+  const flowApex = (flowName: string, seen = new Set<string>()): { cls: string; via: string[] }[] => {
+    const k = flowName.toLowerCase();
+    if (seen.has(k)) return [];
+    seen.add(k);
+    const fl = flows.get(k);
+    if (!fl) return [];
+    const out = fl.apexActions.map((c) => ({ cls: c, via: [`flow:${fl.name}${fl.runMode !== 'DefaultMode' ? ` (${fl.runMode})` : ''}`] }));
+    for (const s of fl.subflows) for (const x of flowApex(s, seen)) out.push({ cls: x.cls, via: [`flow:${fl.name}`, ...x.via] });
+    return out;
+  };
+
+  for (const fn of functions) {
+    const t = fnAgentType.get(fn.name.toLowerCase()) ?? defType;
+    if (fn.type === 'apex') {
+      addEntry({ kind: t, source: `GenAiFunction:${fn.name}`, target: fn.target, via: [] });
+    } else if (fn.type === 'flow') {
+      const hits = flowApex(fn.target);
+      if (!flows.has(fn.target.toLowerCase())) unresolved.push({ source: `GenAiFunction:${fn.name}`, target: fn.target, reason: 'Flow not in the source tree' });
+      for (const h of hits) addEntry({ kind: t, source: `GenAiFunction:${fn.name}`, target: h.cls, via: h.via });
+    } else if (fn.type === 'generatepromptresponse') {
+      const cl = templates.get(fn.target.toLowerCase());
+      if (!cl) unresolved.push({ source: `GenAiFunction:${fn.name}`, target: fn.target, reason: 'Prompt template not in the source tree (retrieve GenAiPromptTemplate). It can ground on Apex' });
+      else for (const c of cl) addEntry({ kind: t, source: `GenAiFunction:${fn.name} > prompt:${fn.target}`, target: c, via: [`prompt:${fn.target}`] });
+    } else {
+      unresolved.push({ source: `GenAiFunction:${fn.name}`, target: fn.target, reason: `invocationTargetType "${fn.type || 'empty'}" has no Apex to follow` });
+    }
+  }
+
+  // Agent Script and API 68 agent definitions: format UNVERIFIED, so read apex:// and flow:// targets from the text
+  for (const f of agentScripts) {
+    cov.xmlFiles++; cov.xmlParsed++;
+    const nm = f.path.replace(/\\/g, '/').split('/').pop()!.split('.')[0];
+    const t: EntryKind = /employee/i.test(f.content) ? 'agent-employee' : /service/i.test(f.content) ? 'agent-service' : defType;
+    for (const m of f.content.matchAll(/apex:\/\/([A-Za-z_]\w*)/g)) addEntry({ kind: t, source: `agent:${nm}`, target: m[1], via: [] });
+    for (const m of f.content.matchAll(/flow:\/\/([A-Za-z_]\w*)/g)) for (const h of flowApex(m[1])) addEntry({ kind: t, source: `agent:${nm}`, target: h.cls, via: h.via });
+  }
+
+  for (const c of classes.values()) {
+    if (c.isTest && !options.includeTests) continue;
+    if (entryModes.includes('invocable') && c.annotations.invocable) addEntry({ kind: 'invocable', source: `@InvocableMethod:${c.name}`, target: c.name, via: [] });
+    if (entryModes.includes('rest') && c.annotations.rest) addEntry({ kind: 'rest', source: `@RestResource:${c.annotations.restUrl ?? c.name}`, target: c.name, via: [] });
+    if (entryModes.includes('aura') && c.annotations.aura) addEntry({ kind: 'aura', source: `@AuraEnabled:${c.name}`, target: c.name, via: [] });
+  }
+
+  // resolve targets (a GenAiFunction target for apex may be "Class" or "Class.method")
+  const resolved: (EntryPoint & { cls: ApexClass })[] = [];
+  for (const e of entries) {
+    const nm = e.target.split('.')[0].toLowerCase();
+    const c = classes.get(nm);
+    if (!c) { unresolved.push({ source: e.source, target: e.target, reason: 'Apex class not in the source tree' }); continue; }
+    resolved.push({ ...e, cls: c });
+  }
+  cov.entryPoints = resolved.length;
+  cov.entriesUnresolved = unresolved.length;
+  if (!entries.length) warnings.push('No entry points found. Retrieve GenAiFunction, GenAiPlugin, GenAiPlannerBundle and Flow metadata, or pass --entry invocable,rest,aura.');
+
+  // call graph: class -> edges
+  const implementers = new Map<string, string[]>();
+  for (const c of classes.values()) {
+    for (const i of [...c.implementsNames, ...(c.extendsName ? [c.extendsName] : [])]) {
+      const k = i.toLowerCase(); (implementers.get(k) ?? implementers.set(k, []).get(k)!).push(c.name.toLowerCase());
+    }
+  }
+  const edges = (c: ApexClass): { to: string; kind: string }[] => {
+    const out: { to: string; kind: string }[] = [];
+    for (const r of c.refs) { const t = classes.get(r.name.toLowerCase()); if (t) out.push({ to: t.name.toLowerCase(), kind: r.kind }); }
+    if (c.extendsName) { const t = classes.get(c.extendsName.toLowerCase()); if (t) out.push({ to: t.name.toLowerCase(), kind: 'extends' }); }
+    for (const i of c.implementsNames) { const t = classes.get(i.toLowerCase()); if (t) out.push({ to: t.name.toLowerCase(), kind: 'implements' }); }
+    for (const impl of implementers.get(c.name.toLowerCase()) ?? []) out.push({ to: impl, kind: 'implementation' });
+    return out;
+  };
+
+  // BFS per entry kind to keep the shortest path and every kind that reaches a class
+  interface Reach { kinds: Set<EntryKind>; path: string[]; callers: Set<string>; entryFirst: boolean; flowModes: Set<string>; viaDynamic: boolean }
+  const reach = new Map<string, Reach>();
+  const queue: { key: string; path: string[]; kind: EntryKind; flowVia: string[] }[] = [];
+  for (const e of resolved) {
+    const key = e.cls.name.toLowerCase();
+    queue.push({ key, path: [...e.via, e.cls.name], kind: e.kind, flowVia: e.via });
+    const r = reach.get(key) ?? { kinds: new Set(), path: [...e.via, e.cls.name], callers: new Set(), entryFirst: true, flowModes: new Set(), viaDynamic: false };
+    r.entryFirst = true; for (const v of e.via) { const m = /\((\w+)\)$/.exec(v); if (m) r.flowModes.add(m[1]); }
+    reach.set(key, r);
+  }
+  // An invocable class that a flow calls takes that flow's run mode, even when the flow is not agent-linked.
+  const flowModeFor = new Map<string, Set<string>>();
+  for (const fl of flows.values()) for (const a of fl.apexActions) { const k = a.toLowerCase(); (flowModeFor.get(k) ?? flowModeFor.set(k, new Set()).get(k)!).add(fl.runMode); }
+  for (const e of resolved) if (e.kind === 'invocable') { const r = reach.get(e.cls.name.toLowerCase())!; for (const m of flowModeFor.get(e.cls.name.toLowerCase()) ?? []) r.flowModes.add(m); }
+  const visited = new Set<string>();
+  while (queue.length) {
+    const { key, path, kind, flowVia } = queue.shift()!;
+    const vk = key + '|' + kind;
+    const r = reach.get(key)!;
+    r.kinds.add(kind);
+    if (visited.has(vk)) continue;
+    visited.add(vk);
+    const c = classes.get(key)!;
+    for (const edge of edges(c)) {
+      const nr = reach.get(edge.to) ?? { kinds: new Set(), path: [...path, classes.get(edge.to)!.name], callers: new Set(), entryFirst: false, flowModes: new Set(), viaDynamic: false };
+      nr.callers.add(key);
+      if (edge.kind === 'dynamic' || edge.kind === 'implementation') nr.viaDynamic = true;
+      for (const m of r.flowModes) nr.flowModes.add(m);
+      reach.set(edge.to, nr);
+      queue.push({ key: edge.to, path: [...path, classes.get(edge.to)!.name], kind, flowVia });
+    }
+  }
+  cov.reachable = reach.size;
+
+  // effective sharing by fixed point: inherited and omitted take the worst of their callers
+  type S = 'with' | 'without';
+  const eff = new Map<string, S>();
+  const entryKeys = new Set(resolved.map((e) => e.cls.name.toLowerCase()));
+  const own = (c: ApexClass, isEntry: boolean, flowModes: Set<string>): S | null => {
+    if (c.sharing === 'with') return 'with';
+    if (c.sharing === 'without') return 'without';
+    if (c.apiVersion !== null && c.apiVersion >= 67 && c.sharing === 'omitted') return 'with';
+    if (c.sharing === 'omitted' || c.sharing === 'inherited') {
+      // An old no-keyword class in an inheritance chain with a v67+ class takes with sharing.
+      let p = c.extendsName ? classes.get(c.extendsName.toLowerCase()) : undefined; let n = 0;
+      while (p && n++ < 10) { if (p.apiVersion !== null && p.apiVersion >= 67 && c.sharing === 'omitted') return 'with'; p = p.extendsName ? classes.get(p.extendsName.toLowerCase()) : undefined; }
+    }
+    if (isEntry) {
+      if (flowModes.has('SystemModeWithoutSharing')) return 'without';
+      if (c.sharing === 'inherited') return 'with';
+      // omitted keyword at an entry point on an old API version: documented to run in system context for REST, async, flows, invocable actions
+      return 'without';
+    }
+    return null; // take from callers
+  };
+  for (let pass = 0; pass < 20; pass++) {
+    let changed = false;
+    for (const [key, r] of reach) {
+      const c = classes.get(key)!;
+      let v = own(c, entryKeys.has(key), r.flowModes);
+      if (v === null) {
+        const cs = [...r.callers].map((k) => eff.get(k)).filter(Boolean) as S[];
+        if (cs.length) v = cs.includes('without') ? 'without' : 'with'; else v = null;
+      } else if (entryKeys.has(key) && (c.sharing === 'omitted' || c.sharing === 'inherited')) {
+        // also a callee: keep worst
+        const cs = [...r.callers].map((k) => eff.get(k)).filter(Boolean) as S[];
+        if (cs.includes('without')) v = 'without';
+      }
+      if (v && eff.get(key) !== v) { eff.set(key, v); changed = true; }
+    }
+    if (!changed) break;
+  }
+
+  const findings: Finding[] = [];
+  for (const [key, r] of reach) {
+    const c = classes.get(key)!;
+    if (c.isTest && !options.includeTests) continue;
+    const f = score(c, r, eff.get(key) ?? 'unknown');
+    findings.push(f);
+  }
+  findings.sort((a, b) => b.score - a.score || a.class.localeCompare(b.class));
+  cov.findings = findings.length;
+
+  return { tool: 'apexreach', version: VERSION, entryModes, agentTypeDefault: agentDefault, coverage: cov, entries: resolved.map(({ cls: _c, ...e }) => e), unresolvedEntries: unresolved, findings, warnings, limits: LIMITS };
+}
+
+const levelOf = (n: number): Level => n >= 75 ? 'critical' : n >= 55 ? 'high' : n >= 35 ? 'medium' : n >= 15 ? 'low' : 'info';
+export const LEVELS: Level[] = ['info', 'low', 'medium', 'high', 'critical'];
+
+function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDynamic: boolean }, sharing: 'with' | 'without' | 'unknown'): Finding {
+  const reasons: string[] = [];
+  const issues: string[] = [];
+  const kinds = [...r.kinds];
+  const v = c.apiVersion;
+  const v67 = v !== null && v >= 67;
+  let s = 0;
+  const entryScore = (k: EntryKind) => k === 'agent-service' ? 30 : k === 'agent-unknown' ? 25 : k === 'agent-employee' ? 18 : 10;
+  const top = kinds.sort((a, b) => entryScore(b) - entryScore(a))[0];
+  s += entryScore(top);
+  reasons.push(top === 'agent-service' ? 'Reachable from a service agent (runs as the agent user for every customer)' : top === 'agent-employee' ? 'Reachable from an employee agent (runs as the signed-in user)' : top === 'agent-unknown' ? 'Reachable from an agent of unknown type (pass --agent-type to set it)' : `Reachable through ${top === 'rest' ? '@RestResource' : top === 'aura' ? '@AuraEnabled' : '@InvocableMethod'}`);
+  if (r.path.length > 3) s -= 3;
+
+  const sysOpsEarly = c.ops.some((o) => o.effective === 'system');
+  const sharingMatters = sharing === 'without' && (!v67 || sysOpsEarly);
+  if (sharing === 'without' && !sharingMatters) reasons.push('Without sharing, but at API 67 plain statements run in user mode, so the keyword does not bypass sharing');
+  if (sharingMatters) { s += 20; reasons.push(c.sharing === 'without' ? 'Declared without sharing' : `Runs without sharing (keyword ${c.sharing}, taken from ${c.sharing === 'inherited' ? 'the caller' : 'the entry context'})`); }
+  if (sharing === 'unknown') { s += 8; reasons.push('Sharing could not be resolved'); }
+
+  const ops = c.ops;
+  const sysOps = ops.filter((o) => o.effective === 'system');
+  const hasDml = ops.some((o) => o.write);
+  const sysWrite = sysOps.some((o) => o.write);
+  const sysRead = sysOps.some((o) => !o.write);
+  const unstripped = sysOps.filter((o) => !o.stripped);
+  if (unstripped.length) {
+    if (sysWrite) { s += 20; reasons.push('Writes in system mode (object and field permissions skipped)'); }
+    else if (sysRead) { s += 10; reasons.push('Reads in system mode (object and field permissions skipped)'); }
+  } else if (sysOps.length) { s += 4; reasons.push('System mode reads covered in part by stripInaccessible'); }
+
+  const objects = [...new Set(ops.flatMap((o) => o.objects))];
+  const sensObjects = objects.filter(isSensitiveObject);
+  const fieldHints = [...new Set(ops.flatMap((o) => o.sensitiveFields))];
+  const sensitive = [...sensObjects, ...fieldHints.map((x) => `field:${x}`)];
+  if (sysOps.length || sharingMatters) {
+    if (fieldHints.length) { s += 15; reasons.push(`Touches sensitive-looking fields (${fieldHints.slice(0, 4).join(', ')})`); }
+    else if (sensObjects.length) { s += 8; reasons.push(`Touches sensitive objects (${sensObjects.slice(0, 4).join(', ')})`); }
+  }
+  const inputBound = [...new Set(ops.flatMap((o) => o.inputBound))];
+  if (inputBound.length && (sysOps.length || sharingMatters)) { s += 10; reasons.push(`Query filter takes caller input (${inputBound.slice(0, 3).join(', ')})`); }
+
+  const seOps = ops.filter((o) => o.declared === 'security-enforced');
+  if (seOps.length && v67) { s += 30; issues.push('WITH SECURITY_ENFORCED does not compile at API 67 and later'); reasons.push('WITH SECURITY_ENFORCED at API 67 (compile error)'); }
+  else if (seOps.length) { reasons.push('Uses WITH SECURITY_ENFORCED (field checks, no polymorphic fields, stops at first error)'); s += 3; }
+
+  if (c.partial && v === null) issues.push('No API version found. Treated as an old version.');
+  if (r.viaDynamic) issues.push('Reached through an interface or virtual class. The agent may never run this class.');
+  if (c.dynamicTypeRefs.length) issues.push(`Dynamic type lookup in this class (${c.dynamicTypeRefs[0]}). Reach beyond it is not followed.`);
+
+  s = Math.max(0, Math.min(100, s));
+  let level = levelOf(s);
+  if (seOps.length && v67 && LEVELS.indexOf(level) < LEVELS.indexOf('medium')) level = 'medium';
+
+  const dbModes = new Set(ops.map((o) => o.effective === 'security-enforced' ? 'user' : o.effective));
+  const dbMode: Finding['dbMode'] = !ops.length ? 'none' : dbModes.size > 1 ? 'mixed' : dbModes.has('system') ? 'system' : 'user';
+  const effective = `${dbMode === 'none' ? 'no DB access' : dbMode === 'mixed' ? 'mixed user and system mode' : dbMode + ' mode'}, ${sharing === 'unknown' ? 'sharing unresolved' : sharing + ' sharing'}`;
+
+  // fix text
+  const fixes: string[] = [];
+  if (sharing === 'without' && c.sharing === 'without' && !sharingMatters) fixes.push('Remove `without sharing` or change it to `with sharing`. At API 67 it does not bypass sharing for plain statements, but it hides intent.');
+  else if (sharingMatters && c.sharing === 'without') fixes.push('Change `without sharing` to `with sharing`. If one query must see all rows, put it in a small inner class marked `without sharing` and document why.');
+  else if (sharingMatters && (c.sharing === 'inherited' || c.sharing === 'omitted') ) fixes.push(`Set \`with sharing\` on the class. Today it takes the sharing of ${c.sharing === 'inherited' ? 'its caller' : 'the entry context'}, which is without sharing here.`);
+  if (seOps.length && v67) fixes.push('Replace `WITH SECURITY_ENFORCED` with `WITH USER_MODE`. The class cannot be saved at API 67 until you do.');
+  const sysDefault = sysOps.filter((o) => o.declared === 'default');
+  if (sysDefault.length && !v67) fixes.push('Add `WITH USER_MODE` to each query, `as user` to each DML statement (or `AccessLevel.USER_MODE` to Database calls). Or raise the class API version to 67, which makes this the default.');
+  const explicitSys = sysOps.filter((o) => o.declared === 'system');
+  if (explicitSys.length) fixes.push('Keep `WITH SYSTEM_MODE` only where the agent user must see more than its own access. Narrow the query, filter by the caller record, and write down why.');
+  if (!v67 && v !== null && sysDefault.length) fixes.push('If you raise the version to 67, check first: (1) the agent user permission set grants read on every object and field the class uses, (2) tests run with System.runAs(agentUser), (3) queries that need system access carry `WITH SYSTEM_MODE`, (4) no `WITH SECURITY_ENFORCED` is left, (5) callers that relied on the old sharing default, (6) test classes also run in user mode at 67: inserts of test data can fail on field access until you use `insert as system` or run the setup as a user with access.');
+  if (!v67 && v !== null && !sysDefault.length && fixes.length) fixes.push('Raising the class API version to 67 also makes an omitted sharing keyword mean `with sharing`.');
+  if (v67 && !fixes.length && ops.length) fixes.push('No change needed. Check that the agent user permission set grants read on the objects and fields used. User mode now filters what it cannot see.');
+  if (v67 && !fixes.length && !ops.length) fixes.push('No database access in this class. Nothing to change.');
+  if (!fixes.length) fixes.push(ops.length ? 'Review the listed statements.' : 'No database access in this class. Nothing to change.');
+
+  return {
+    class: c.name, file: c.file, apiVersion: v, score: s, level, entryKinds: kinds, path: r.path,
+    sharingDeclared: c.sharing, sharingEffective: sharing, dbMode, effective, hasDml, objects, sensitive, inputBound, reasons, issues,
+    fix: fixes.join(' '), limits: [],
+    ops: ops.map((o) => ({ line: o.line, kind: o.kind + (o.write ? ' (write)' : ''), declared: o.declared, effective: o.effective, objects: o.objects, text: o.text }))
+  };
+}

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<GenAiFunction xmlns="http://soap.sforce.com/2006/04/metadata">
+    <description>Send_Digest</description>
+    <invocationTarget>Digest_Prompt</invocationTarget>
+    <invocationTargetType>prompt</invocationTargetType>
+    <isConfirmationRequired>false</isConfirmationRequired>
+    <masterLabel>Send_Digest</masterLabel>
+</GenAiFunction>

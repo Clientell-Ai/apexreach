@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<GenAiPlannerBundle xmlns="http://soap.sforce.com/2006/04/metadata">
+    <description>Service agent planner</description>
+    <genAiPlugins><genAiPluginName>Service_Topic</genAiPluginName></genAiPlugins>
+    <masterLabel>Service Planner</masterLabel>
+    <plannerType>AiCopilot__ReAct</plannerType>
+</GenAiPlannerBundle>

@@ -1,0 +1,300 @@
+import type { ApexClass, ApexOp, Sharing } from './types';
+
+/** Blank comments and string contents. Output has the same length as the input, so offsets match. */
+export function sanitize(src: string): string {
+  const out: string[] = [];
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    const d = src[i + 1];
+    if (c === '/' && d === '/') { while (i < n && src[i] !== '\n') { out.push(' '); i++; } continue; }
+    if (c === '/' && d === '*') {
+      out.push(' ', ' '); i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) { out.push(src[i] === '\n' ? '\n' : ' '); i++; }
+      if (i < n) { out.push(' ', ' '); i += 2; }
+      continue;
+    }
+    if (c === "'") {
+      out.push("'"); i++;
+      while (i < n && src[i] !== "'" && src[i] !== '\n') {
+        if (src[i] === '\\' && i + 1 < n) { out.push(' ', ' '); i += 2; continue; }
+        out.push(' '); i++;
+      }
+      if (i < n && src[i] === "'") { out.push("'"); i++; }
+      continue;
+    }
+    out.push(c); i++;
+  }
+  return out.join('');
+}
+
+function lineOf(src: string, idx: number): number {
+  let l = 1;
+  for (let i = 0; i < idx && i < src.length; i++) if (src.charCodeAt(i) === 10) l++;
+  return l;
+}
+
+function matchBrace(code: string, open: number): number {
+  let depth = 0;
+  for (let i = open; i < code.length; i++) {
+    if (code[i] === '{') depth++;
+    else if (code[i] === '}') { depth--; if (depth === 0) return i; }
+  }
+  return code.length - 1;
+}
+
+function sharingOf(mods: string): Sharing {
+  const m = mods.toLowerCase();
+  if (/\bwithout\s+sharing\b/.test(m)) return 'without';
+  if (/\binherited\s+sharing\b/.test(m)) return 'inherited';
+  if (/\bwith\s+sharing\b/.test(m)) return 'with';
+  return 'omitted';
+}
+
+const SENSITIVE_FIELD = /\b(ssn|social_?security\w*|tax_?id|dob|birth_?date|date_?of_?birth|salary|compensation|income|phone|mobile\w*|email|passport\w*|national_?id|license_?number|medical\w*|diagnos\w*|health\w*|patient\w*|credit_?card\w*|card_?number|bank_?account\w*|iban|password\w*|secret\w*|token\w*|address|mailing\w*|billing\w*)\b/gi;
+const SENSITIVE_STD = /^(contact|account|case|opportunity|user|lead|person\w*|order|contract|quote|asset|campaignmember)$/i;
+const PII_OBJECT_NAME = /(patient|member|claim|employee|customer|applicant|beneficiar|subscriber|payment|invoice|health|medical|account|contact|person|case)/i;
+
+export function isSensitiveObject(o: string): boolean {
+  const base = o.replace(/__c$|__x$|__mdt$/i, '');
+  return SENSITIVE_STD.test(o) || (/__c$/i.test(o) && PII_OBJECT_NAME.test(base));
+}
+
+const KW = new Set(['if', 'for', 'while', 'switch', 'return', 'new', 'catch', 'when', 'else', 'try', 'do', 'this', 'super', 'null', 'true', 'false', 'void', 'static', 'public', 'private', 'global', 'class', 'instanceof', 'throw', 'final', 'transient', 'insert', 'update', 'delete', 'upsert', 'undelete', 'merge']);
+
+interface ClassRegion { name: string; start: number; bodyStart: number; end: number; sharing: Sharing; parent: number; isInterface: boolean; extendsName: string | null; implementsNames: string[]; mods: string }
+
+function findRegions(code: string): ClassRegion[] {
+  const regions: ClassRegion[] = [];
+  const re = /\b(class|interface|enum)\s+([A-Za-z_]\w*)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(code))) {
+    if (code[m.index - 1] === '.') continue;
+    let b = m.index - 1;
+    while (b >= 0 && !';{}'.includes(code[b])) b--;
+    const mods = code.slice(b + 1, m.index);
+    if (/[=()]/.test(mods.replace(/@\w+\s*\([^)]*\)/g, ''))) continue; // not a declaration
+    const open = code.indexOf('{', m.index);
+    if (open < 0) continue;
+    const header = code.slice(m.index + m[0].length, open);
+    const ext = /\bextends\s+([\w.]+)/i.exec(header);
+    const imp = /\bimplements\s+([\w.,\s<>]+?)(?=\s*$|\s+extends\b)/i.exec(header);
+    const end = matchBrace(code, open);
+    regions.push({
+      name: m[2], start: m.index, bodyStart: open, end, sharing: sharingOf(mods),
+      parent: -1, isInterface: m[1].toLowerCase() === 'interface',
+      extendsName: ext ? ext[1].split('.').pop()! : null,
+      implementsNames: imp ? imp[1].split(',').map((s) => s.trim().replace(/<.*$/, '').split('.').pop()!).filter(Boolean) : [],
+      mods
+    });
+  }
+  regions.sort((a, b) => a.start - b.start);
+  for (let i = 0; i < regions.length; i++) {
+    for (let j = i - 1; j >= 0; j--) if (regions[j].start < regions[i].start && regions[j].end > regions[i].end) { regions[i].parent = j; break; }
+  }
+  return regions;
+}
+
+function innermost(regions: ClassRegion[], idx: number): number {
+  let best = -1;
+  for (let i = 0; i < regions.length; i++) if (idx >= regions[i].bodyStart && idx <= regions[i].end) best = i;
+  return best;
+}
+
+function effectiveSharingOfRegion(regions: ClassRegion[], i: number): Sharing {
+  // UNVERIFIED in Salesforce docs: an inner class with no keyword is treated as taking its outer class keyword.
+  let r = regions[i];
+  while (r.sharing === 'omitted' && r.parent >= 0) r = regions[r.parent];
+  return r.sharing;
+}
+
+/** Declared mode in the clause following a query or call. */
+function modeIn(text: string): ApexOp['declared'] {
+  if (/WITH\s+USER_MODE/i.test(text) || /AccessLevel\.USER_MODE/i.test(text) || /\bAS\s+USER\b/i.test(text)) return 'user';
+  if (/WITH\s+SYSTEM_MODE/i.test(text) || /AccessLevel\.SYSTEM_MODE/i.test(text) || /\bAS\s+SYSTEM\b/i.test(text)) return 'system';
+  if (/WITH\s+SECURITY_ENFORCED/i.test(text)) return 'security-enforced';
+  return 'default';
+}
+
+function objectsFromSoql(q: string): string[] {
+  const out: string[] = [];
+  const re = /\bFROM\s+([A-Za-z_][\w.]*)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(q))) out.push(m[1]);
+  return out;
+}
+
+/** Find the end of a statement (`;` outside brackets and parens), from `from`. */
+function stmtEnd(code: string, from: number): number {
+  let depth = 0;
+  for (let i = from; i < code.length; i++) {
+    const c = code[i];
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' || c === ']' || c === '}') { depth--; if (depth < 0) return i; }
+    else if (c === ';' && depth <= 0) return i;
+  }
+  return code.length;
+}
+
+export function parseApex(file: string, name: string, orig: string, apiVersion: number | null, metaOk: boolean): ApexClass {
+  const code = sanitize(orig);
+  const regions = findRegions(code);
+  const top = regions.find((r) => r.parent === -1) ?? null;
+  const partial = !top || !metaOk;
+  const clsName = top?.name ?? name;
+  const innerSharing: Record<string, Sharing> = {};
+  regions.forEach((r, i) => { if (r.parent !== -1) innerSharing[r.name] = effectiveSharingOfRegion(regions, i); });
+
+  const annotations = {
+    invocable: /@InvocableMethod\b/i.test(code),
+    rest: /@RestResource\b/i.test(code),
+    aura: /@AuraEnabled\b/i.test(code),
+    restUrl: undefined as string | undefined
+  };
+  const ru = /@RestResource\s*\(\s*urlMapping\s*=\s*'([^']*)'/i.exec(orig);
+  if (ru) annotations.restUrl = ru[1];
+
+  // parameters and @InvocableVariable names that can carry agent input
+  const inputNames = new Set<string>();
+  const pr = /\b(?:public|global|private|protected)?\s*(?:static\s+)?[\w<>\[\],.\s]+?\s+(\w+)\s*\(([^()]*)\)\s*\{/g;
+  let pm: RegExpExecArray | null;
+  while ((pm = pr.exec(code))) {
+    if (KW.has(pm[1].toLowerCase())) continue;
+    for (const p of pm[2].split(',')) { const w = p.trim().split(/\s+/); const last = w[w.length - 1]; if (last && /^\w+$/.test(last) && w.length > 1) inputNames.add(last.toLowerCase()); }
+  }
+  const iv = /@InvocableVariable[^;]*?\b(\w+)\s*(?:;|=)/gi;
+  while ((pm = iv.exec(code))) inputNames.add(pm[1].toLowerCase());
+
+  // variable type map for DML targets
+  const varType = new Map<string, string>();
+  const vt = /\b([A-Za-z_]\w*)\s*(?:<\s*([A-Za-z_]\w*)\s*>)?\s+([a-z_]\w*)\s*(?==|;|,|\)|:)/g;
+  while ((pm = vt.exec(code))) {
+    const t = pm[2] ?? pm[1];
+    if (!KW.has(pm[1].toLowerCase())) varType.set(pm[3].toLowerCase(), t);
+  }
+
+  const usesStripInaccessible = /Security\s*\.\s*stripInaccessible\b/i.test(code);
+  const ops: ApexOp[] = [];
+
+  function addOp(partial: Omit<ApexOp, 'effective' | 'stripped' | 'inClass' | 'line' | 'text'> & { idx: number; end: number }) {
+    const ri = innermost(regions, partial.idx);
+    const stmt = orig.slice(partial.idx, partial.end).replace(/\s+/g, ' ').trim();
+    const eff: ApexOp['effective'] =
+      partial.declared === 'user' ? 'user'
+      : partial.declared === 'system' ? 'system'
+      : partial.declared === 'security-enforced' ? 'security-enforced'
+      : (apiVersion !== null && apiVersion >= 67 ? 'user' : 'system');
+    ops.push({
+      kind: partial.kind, declared: partial.declared, effective: eff,
+      stripped: usesStripInaccessible && eff === 'system' && partial.declared === 'default',
+      write: partial.write, objects: partial.objects, line: lineOf(orig, partial.idx), text: stmt.slice(0, 220),
+      inputBound: partial.inputBound, sensitiveFields: partial.sensitiveFields, dynamic: partial.dynamic,
+      inClass: ri >= 0 ? regions[ri].name : clsName
+    });
+  }
+
+  function boundNames(q: string): string[] {
+    const out: string[] = [];
+    const re = /:\s*([A-Za-z_]\w*)/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(q))) if (inputNames.has(m[1].toLowerCase())) out.push(m[1]);
+    return [...new Set(out)];
+  }
+  function sensFields(q: string): string[] {
+    const found = new Set<string>();
+    for (const m of q.matchAll(SENSITIVE_FIELD)) found.add(m[1].toLowerCase());
+    return [...found];
+  }
+
+  const qRanges: [number, number][] = [];
+  // inline SOQL / SOSL in brackets
+  for (let i = 0; i < code.length; i++) {
+    if (code[i] !== '[') continue;
+    const rest = code.slice(i + 1, i + 12);
+    const isQ = /^\s*SELECT\b/i.test(rest); const isS = /^\s*FIND\b/i.test(rest);
+    if (!isQ && !isS) continue;
+    let depth = 0; let j = i;
+    for (; j < code.length; j++) { if (code[j] === '[') depth++; else if (code[j] === ']') { depth--; if (depth === 0) break; } }
+    const qOrig = orig.slice(i + 1, j);
+    const qCode = code.slice(i + 1, j);
+    const objs = isQ ? objectsFromSoql(qCode) : (/RETURNING\s+([A-Za-z_]\w*)/i.exec(qCode)?.[1] ? [...qCode.matchAll(/RETURNING\s+([\w,()\s]+)/gi)].flatMap((x) => x[1].split(',').map((s) => s.trim().split(/[\s(]/)[0])).filter(Boolean) : []);
+    addOp({ kind: isQ ? 'soql' : 'sosl', declared: modeIn(qCode), write: false, objects: objs, inputBound: boundNames(qCode), sensitiveFields: sensFields(qOrig), dynamic: false, idx: i, end: j + 1 });
+    qRanges.push([i, j]);
+    i = j;
+  }
+
+  // DML statements: insert x; update as user x; ...
+  const dml = /(?:^|[;{}\s])(insert|update|upsert|delete|undelete|merge)\s+(as\s+(?:user|system)\s+)?(?!\()([^;]*)/gi;
+  while ((pm = dml.exec(code))) {
+    const idx = pm.index + (pm[0].length - pm[0].trimStart().length);
+    if (qRanges.some(([a, b]) => idx > a && idx < b)) continue;
+    const before = code.slice(Math.max(0, pm.index - 40), pm.index + 1);
+    if (/\.\s*$/.test(before.slice(0, -1))) continue; // method call, not statement
+    const tail = pm[3];
+    if (/^\s*[=(.]/.test(tail) || /^\s*$/.test(tail)) continue;
+    const target = tail.trim();
+    let obj: string | null = null;
+    const nw = /^new\s+([A-Za-z_]\w*)/i.exec(target);
+    if (nw) obj = nw[1]; else { const v = /^([A-Za-z_]\w*)/.exec(target); if (v) obj = varType.get(v[1].toLowerCase()) ?? null; }
+    addOp({ kind: 'dml', declared: modeIn(pm[2] ?? ''), write: true, objects: obj ? [obj] : [], inputBound: [], sensitiveFields: sensFields(orig.slice(idx, idx + tail.length + 8)), dynamic: false, idx, end: idx + pm[0].length });
+  }
+
+  // Database.* calls
+  const dbre = /\bDatabase\s*\.\s*(query|queryWithBinds|getQueryLocator|countQuery|insert|insertImmediate|update|upsert|delete|undelete|merge|convertLead|emptyRecycleBin|updateImmediate|deleteImmediate)\s*\(/gi;
+  while ((pm = dbre.exec(code))) {
+    const open = pm.index + pm[0].length - 1;
+    let depth = 0; let j = open;
+    for (; j < code.length; j++) { if (code[j] === '(') depth++; else if (code[j] === ')') { depth--; if (depth === 0) break; } }
+    const argsCode = code.slice(open, j + 1);
+    const argsOrig = orig.slice(open, j + 1);
+    const m = pm[1].toLowerCase();
+    const isRead = /query|countquery/.test(m);
+    let objs: string[] = [];
+    let dynamic = false;
+    if (isRead) {
+      dynamic = true;
+      objs = objectsFromSoql(argsOrig);
+      if (!objs.length) { const stmt = orig.slice(Math.max(0, pm.index - 600), pm.index); /* query built earlier: look for string with FROM */ objs = objectsFromSoql(stmt.split(';').slice(-6).join(';')); }
+    } else {
+      const first = /^\(\s*(?:new\s+)?([A-Za-z_]\w*)/.exec(argsCode);
+      if (first) { const fv = first[1]; objs = [/^new/i.test(argsCode.slice(1).trim()) ? fv : (varType.get(fv.toLowerCase()) ?? '')].filter(Boolean); }
+    }
+    addOp({ kind: 'database', declared: modeIn(argsCode + argsOrig), write: !isRead, objects: objs, inputBound: isRead ? boundNames(argsOrig.replace(/'[^']*'/g, (s) => s)) : [], sensitiveFields: sensFields(argsOrig), dynamic, idx: pm.index, end: j + 1 });
+  }
+  ops.sort((a, b) => a.line - b.line);
+
+  // references to other classes
+  const refs = new Map<string, 'new' | 'static' | 'type' | 'dynamic'>();
+  const own = new Set(regions.map((r) => r.name.toLowerCase()));
+  const idre = /(?<![\w.'])([A-Z_a-z]\w*)(?=\s*(\.|\(|<|\s|,|\)|;|>|\[|$|:))/g;
+  let im: RegExpExecArray | null;
+  const NEWRE = /\bnew\s+([A-Za-z_]\w*)/gi;
+  while ((im = NEWRE.exec(code))) refs.set(im[1], 'new');
+  const STATICRE = /(?<![\w.])([A-Za-z_]\w*)\s*\.\s*[A-Za-z_]\w*\s*\(/g;
+  while ((im = STATICRE.exec(code))) if (!refs.has(im[1])) refs.set(im[1], 'static');
+  while ((im = idre.exec(code))) { if (!refs.has(im[1])) refs.set(im[1], 'type'); }
+  for (const r of regions) { if (r.extendsName) refs.set(r.extendsName, 'type'); for (const x of r.implementsNames) refs.set(x, 'type'); }
+  const dynamicTypeRefs: string[] = [];
+  const fn = /Type\s*\.\s*forName\s*\(\s*'([^']*)'|Type\s*\.\s*forName\s*\(([^)]*)\)/gi;
+  let fm: RegExpExecArray | null;
+  const fnOrig = /Type\s*\.\s*forName\s*\(\s*(?:'([\w.]+)'|([^)]*))\)/gi;
+  while ((fm = fnOrig.exec(orig))) { if (fm[1]) { refs.set(fm[1].split('.').pop()!, 'dynamic'); } else dynamicTypeRefs.push('Type.forName(' + (fm[2] ?? '').trim().slice(0, 40) + ')'); }
+  void fn;
+  const selfLow = clsName.toLowerCase();
+  const refList = [...refs.entries()].filter(([n]) => n.toLowerCase() !== selfLow && !own.has(n.toLowerCase())).map(([n, kind]) => ({ name: n, kind }));
+  // Outer.Inner style: 'Outer.Inner.method' gives Outer through the static pattern already
+
+  return {
+    name: clsName, file, apiVersion,
+    sharing: top ? top.sharing : 'omitted',
+    innerSharing,
+    isInterface: top?.isInterface ?? false,
+    extendsName: top?.extendsName ?? null,
+    implementsNames: top?.implementsNames ?? [],
+    isTest: /@IsTest\b/i.test(code),
+    annotations,
+    refs: refList, dynamicTypeRefs,
+    ops, usesStripInaccessible, partial
+  };
+}
