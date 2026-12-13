@@ -176,6 +176,58 @@ describe('stripInaccessible coverage', () => {
 });
 
 describe('unknown calls and entry contexts', () => {
+  it('recognizes ordinary platform types, exceptions and multi-argument generic variables', () => {
+    const src = `public with sharing class PlatformCalls {
+      @AuraEnabled public static void run() {
+        HttpRequest req = new HttpRequest();
+        HttpResponse response = new Http().send(req);
+        EventBus.publish(new Ping__e());
+        Savepoint sp = Database.setSavepoint();
+        Map<Id, Account> byId = new Map<Id, Account>();
+        Map<Id, Map<String, List<Account>>> nested = new Map<Id, Map<String, List<Account>>>();
+        System.debug(byId.keySet());
+        System.debug(nested.keySet());
+        Approval.ProcessSubmitRequest request;
+        Continuation continuation;
+        QueueableContext queueableContext;
+        SchedulableContext schedulableContext;
+        Finalizer finalizer;
+        FinalizerContext finalizerContext;
+        Callable callable;
+        Request baseRequest;
+        SObjectType objectType;
+        SObjectField field;
+        DescribeSObjectResult objectDescription;
+        DescribeFieldResult fieldDescription;
+        LoggingLevel level;
+        throw new AuraHandledException('error');
+      }
+      void retry() { try {} catch (CalloutException e) {} }
+    }`;
+    const [finding] = scanFiles(clsFiles('PlatformCalls', src, 67), { entry: ['aura'] }).findings;
+    expect(finding.issues).toEqual([]);
+  });
+
+  it('does not pass a low severity gate when the only work is unscanned', () => {
+    const src = 'public with sharing class Call { @AuraEnabled public static void run() { MgdPkg.Helper.doWrite(); } }';
+    const [finding] = scanFiles(clsFiles('Call', src, 67), { entry: ['aura'] }).findings;
+    expect(finding).toMatchObject({ score: 15, level: 'low' });
+  });
+
+  it('does not substitute the namespace root for a qualified class', () => {
+    const src = 'public with sharing class Call { @AuraEnabled public static void run() { pkg.Remote.run(); } }';
+    const input = [...clsFiles('Call', src, 67), ...clsFiles('pkg', 'public class pkg {}', 67)];
+    const missing = byName(scanFiles(input, { entry: ['aura'] }));
+    expect(missing.Call.issues).toContain('Calls into pkg.Remote, not scanned: unknown, not safe.');
+    expect(missing.pkg).toBeUndefined();
+    const complete = byName(scanFiles([...input, ...clsFiles('pkg.Remote', 'public class Remote {}', 67)], { entry: ['aura'] }));
+    expect(complete.Call.issues).toEqual([]);
+    expect(complete.Remote.path).toEqual(['Call', 'Remote']);
+    expect(complete.pkg).toBeUndefined();
+    const [sameRoot] = scanFiles(clsFiles('pkg', src.replace('class Call', 'class pkg'), 67), { entry: ['aura'] }).findings;
+    expect(sameRoot.issues).toContain('Calls into pkg.Remote, not scanned: unknown, not safe.');
+  });
+
   it('flags missing helpers without mistaking platform or instance calls for missing classes', () => {
     const src = `public with sharing class Entry {
       @AuraEnabled public static void run(List<String> values) {
@@ -211,6 +263,40 @@ describe('unknown calls and entry contexts', () => {
     expect(f.fix).toContain('WITH USER_MODE');
     expect(f.fix).not.toContain('Set `with sharing`');
     expect(scanFiles(source, { entry: ['aura', 'invocable'] }).findings[0].sharingEffective).toBe('without');
+  });
+});
+
+describe('Apex flow calls', () => {
+  const src = `public with sharing class FlowCall {
+    @AuraEnabled public static void run() {
+      Flow.Interview.createInterview('Sys_Flow', new Map<String,Object>()).start();
+      new Flow.Interview.Other_Flow(new Map<String,Object>()).start();
+      // new Flow.Interview.Comment_Flow(args).start();
+      System.debug('new Flow.Interview.Decoy_Flow(args).start()');
+    }
+  }`;
+  const input = clsFiles('FlowCall', src, 67);
+
+  it('reports missing typed and literal flows without claiming no change is needed', () => {
+    const [finding] = scanFiles(input, { entry: ['aura'] }).findings;
+    expect(finding.issues).toEqual(['Sys_Flow', 'Other_Flow'].map((name) => `Starts flow ${name}, not followed: unknown, not safe`));
+    expect(finding.effective).toContain('DB access unknown');
+    expect(finding.fix).not.toContain('Nothing to change');
+  });
+
+  it('follows an Apex-started flow and its subflow to system-mode Apex', () => {
+    const r = scanFiles([
+      ...input,
+      { path: 'Sys_Flow.flow-meta.xml', content: '<Flow><subflows><flowName>Child_Flow</flowName></subflows></Flow>' },
+      { path: 'Child_Flow.flow-meta.xml', content: '<Flow><runInMode>SystemModeWithoutSharing</runInMode><actionCalls><actionType>apex</actionType><actionName>Writer</actionName></actionCalls></Flow>' },
+      ...clsFiles('Writer', 'public inherited sharing class Writer { @InvocableMethod public static void run(List<Account> rows) { insert rows; } }', 62)
+    ], { entry: ['aura'] });
+    const f = byName(r);
+    expect(f.FlowCall.issues).toEqual(['Starts flow Other_Flow, not followed: unknown, not safe']);
+    expect(f.Writer).toMatchObject({
+      entryKinds: ['aura'], path: ['FlowCall', 'flow:Sys_Flow', 'flow:Child_Flow (SystemModeWithoutSharing)', 'Writer'],
+      hasDml: true, dbMode: 'system', sharingEffective: 'without', level: 'high'
+    });
   });
 });
 

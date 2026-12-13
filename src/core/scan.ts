@@ -26,7 +26,8 @@ const LIMITS = [
   'Agent Script (.agent) and API 68 AiAgentDefinition/AiAgentDefinitionVersion files are searched only for literal apex:// and flow:// targets. Structured API 68 targets are not supported. To retrieve the supported agent metadata types, use --api-version 67.0.',
   'apexreach reads the bot user name from Bot metadata. It does not read that user\'s permissions. Check the permission sets of the bot user in the org. Employee agents run as the signed-in user.',
   'An inner class with no keyword follows its own rules (API 67 and later: with sharing; older: the caller). It does not take the outer class keyword.',
-  'References to classes outside the input, including managed packages, are not followed. Their behavior is unknown, not safe. In paste mode include helpers and their API versions to scan beyond the pasted entry class.'
+  'References to classes outside the input, including managed packages, are not followed. Their behavior is unknown, not safe. In paste mode include helpers and their API versions to scan beyond the pasted entry class.',
+  'Apex-started flows are followed to Apex actions and subflows when their metadata is present. This does not check database operations implemented in flow elements.'
 ];
 
 export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Report {
@@ -108,7 +109,8 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
     const p = f.path;
     if (kind === 'flow') {
       cov.flows++;
-      const r = doc.Flow ?? {};
+      const r = doc.Flow;
+      if (r == null) continue;
       const name = nameOf(p, /\.flow-meta\.xml$/i);
       flows.set(name.toLowerCase(), {
         name,
@@ -167,14 +169,14 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
   const addEntry = (e: EntryPoint) => entries.push(e);
 
   // flow reachability: flow name -> apex classes (follows subflows)
-  const flowApex = (flowName: string, seen = new Set<string>()): { cls: string; via: string[] }[] => {
+  const flowApex = (flowName: string, seen = new Set<string>(), missing?: Set<string>): { cls: string; via: string[] }[] => {
     const k = flowName.toLowerCase();
     if (seen.has(k)) return [];
     seen.add(k);
     const fl = flows.get(k);
-    if (!fl) return [];
+    if (!fl) { missing?.add(flowName); return []; }
     const out = fl.apexActions.map((c) => ({ cls: c, via: [`flow:${fl.name}${fl.runMode !== 'DefaultMode' ? ` (${fl.runMode})` : ''}`] }));
-    for (const s of fl.subflows) for (const x of flowApex(s, seen)) out.push({ cls: x.cls, via: [`flow:${fl.name}`, ...x.via] });
+    for (const s of fl.subflows) for (const x of flowApex(s, seen, missing)) out.push({ cls: x.cls, via: [`flow:${fl.name}`, ...x.via] });
     return out;
   };
 
@@ -237,12 +239,24 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
       const k = i.toLowerCase(); (implementers.get(k) ?? implementers.set(k, []).get(k)!).push(c.name.toLowerCase());
     }
   }
-  const edges = (c: ApexClass): { to: string; kind: string }[] => {
-    const out: { to: string; kind: string }[] = [];
-    for (const r of c.refs) { const t = classes.get(r.name.toLowerCase()); if (t) out.push({ to: t.name.toLowerCase(), kind: r.kind }); }
+  const flowIssues = new Map<ApexClass, Set<string>>();
+  const edges = (c: ApexClass): { to: string; kind: string; via?: string[] }[] => {
+    const out: { to: string; kind: string; via?: string[] }[] = [];
+    for (const r of c.refs) { const to = r.name.toLowerCase(); if (classes.has(to)) out.push({ to, kind: r.kind }); }
     if (c.extendsName) { const t = classes.get(c.extendsName.toLowerCase()); if (t) out.push({ to: t.name.toLowerCase(), kind: 'extends' }); }
     for (const i of c.implementsNames) { const t = classes.get(i.toLowerCase()); if (t) out.push({ to: t.name.toLowerCase(), kind: 'implements' }); }
     for (const impl of implementers.get(c.name.toLowerCase()) ?? []) out.push({ to: impl, kind: 'implementation' });
+    const missing = new Set<string>();
+    for (const flow of c.flowRefs ?? []) {
+      if (!flow) { missing.add('with an unresolved name'); continue; }
+      for (const { cls, via } of flowApex(flow, new Set(), missing)) {
+        const to = cls.toLowerCase();
+        const target = classes.get(to);
+        if (!target || (target.isTest && !options.includeTests)) missing.add(`${flow} (Apex action ${cls})`);
+        else out.push({ to, kind: 'flow', via });
+      }
+    }
+    if (missing.size) flowIssues.set(c, missing);
     return out;
   };
 
@@ -262,6 +276,7 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
   for (const fl of flows.values()) for (const a of fl.apexActions) { const k = a.toLowerCase(); (flowModeFor.get(k) ?? flowModeFor.set(k, new Set()).get(k)!).add(fl.runMode); }
   for (const e of resolved) if (e.kind === 'invocable') { const r = reach.get(e.cls.name.toLowerCase())!; for (const m of flowModeFor.get(e.cls.name.toLowerCase()) ?? []) r.flowModes.add(m); }
   const visited = new Set<string>();
+  const flowEntries = new Set<string>();
   while (queue.length) {
     const { key, path, kind, flowVia } = queue.shift()!;
     const vk = key + '|' + kind;
@@ -271,12 +286,17 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
     visited.add(vk);
     const c = classes.get(key)!;
     for (const edge of edges(c)) {
-      const nr = reach.get(edge.to) ?? { kinds: new Set(), path: [...path, classes.get(edge.to)!.name], callers: new Set(), entryFirst: false, flowModes: new Set(), viaDynamic: false };
+      const nextPath = [...path, ...(edge.via ?? []), classes.get(edge.to)!.name];
+      const nr = reach.get(edge.to) ?? { kinds: new Set(), path: nextPath, callers: new Set(), entryFirst: false, flowModes: new Set(), viaDynamic: false };
       nr.callers.add(key);
       if (edge.kind === 'dynamic' || edge.kind === 'implementation') nr.viaDynamic = true;
       for (const m of r.flowModes) nr.flowModes.add(m);
+      if (edge.via) {
+        flowEntries.add(edge.to);
+        for (const v of edge.via) { const m = /\((\w+)\)$/.exec(v); if (m) nr.flowModes.add(m[1]); }
+      }
       reach.set(edge.to, nr);
-      queue.push({ key: edge.to, path: [...path, classes.get(edge.to)!.name], kind, flowVia });
+      queue.push({ key: edge.to, path: nextPath, kind, flowVia });
     }
   }
   cov.reachable = reach.size;
@@ -290,7 +310,7 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
     if (!directKinds.has(key)) directKinds.set(key, new Set());
     directKinds.get(key)!.add(e.kind);
   }
-  const own = (c: ApexClass, entries: Set<EntryKind> | undefined, flowModes: Set<string>): S | null => {
+  const own = (c: ApexClass, entries: Set<EntryKind> | undefined, flowModes: Set<string>, flowEntry: boolean): S | null => {
     if (c.sharing === 'with') return 'with';
     if (c.sharing === 'without') return 'without';
     if (c.apiVersion !== null && c.apiVersion >= 67 && c.sharing === 'omitted') return 'with';
@@ -299,8 +319,8 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
       let p = c.extendsName ? classes.get(c.extendsName.toLowerCase()) : undefined; let n = 0;
       while (p && n++ < 10) { if (p.apiVersion !== null && p.apiVersion >= 67 && c.sharing === 'omitted') return 'with'; p = p.extendsName ? classes.get(p.extendsName.toLowerCase()) : undefined; }
     }
-    if (entries) {
-      if (entries.size === 1 && entries.has('aura') && c.sharing === 'omitted') return 'with';
+    if (entries || flowEntry) {
+      if (!flowEntry && entries?.size === 1 && entries.has('aura') && c.sharing === 'omitted') return 'with';
       if (flowModes.has('SystemModeWithoutSharing')) return 'without';
       if (c.sharing === 'inherited') return 'with';
       // omitted keyword at an entry point on an old API version: documented to run in system context for REST, async, flows, invocable actions
@@ -312,7 +332,7 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
     let changed = false;
     for (const [key, r] of reach) {
       const c = classes.get(key)!;
-      let v = own(c, directKinds.get(key), r.flowModes);
+      let v = own(c, directKinds.get(key), r.flowModes, flowEntries.has(key));
       if (v === null) {
         const cs = [...r.callers].map((k) => eff.get(k)).filter(Boolean) as S[];
         if (cs.length) v = cs.includes('without') ? 'without' : 'with'; else v = null;
@@ -332,10 +352,10 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
     if (c.isTest && !options.includeTests) continue;
     const unscanned = [...new Map(c.classRefs.filter((name) => {
       const ref = name.toLowerCase();
-      const target = classes.get(ref) ?? classes.get(ref.split('.')[0]);
+      const target = classes.get(ref);
       return !target || (target.isTest && !options.includeTests);
     }).map((name) => [name.toLowerCase(), name])).values()];
-    const f = score(c, r, eff.get(key) ?? 'unknown', unscanned, directKinds.get(key)?.has('aura') ?? false);
+    const f = score(c, r, eff.get(key) ?? 'unknown', unscanned, flowIssues.get(c), directKinds.get(key)?.has('aura') ?? false);
     findings.push(f);
   }
   // Triggers: parsed here, listed when below API 67 and on an object that reached code writes.
@@ -378,7 +398,7 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
 const levelOf = (n: number): Level => n >= 75 ? 'critical' : n >= 55 ? 'high' : n >= 35 ? 'medium' : n >= 15 ? 'low' : 'info';
 export const LEVELS: Level[] = ['info', 'low', 'medium', 'high', 'critical'];
 
-function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDynamic: boolean }, sharingIn: 'with' | 'without' | 'unknown', unscanned: string[], auraEntry: boolean): Finding {
+function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDynamic: boolean }, sharingIn: 'with' | 'without' | 'unknown', unscanned: string[], missingFlows: Set<string> | undefined, auraEntry: boolean): Finding {
   let sharing: 'with' | 'without' | 'unknown' = sharingIn;
   const reasons: string[] = [];
   const issues: string[] = [];
@@ -434,14 +454,18 @@ function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDyna
   if (r.viaDynamic) issues.push('Reached through an interface or virtual class. The agent may never run this class.');
   if (c.dynamicTypeRefs.length) issues.push(`Dynamic type lookup in this class (${c.dynamicTypeRefs[0]}). Reach beyond it is not followed.`);
   for (const name of unscanned) issues.push(`Calls into ${name}, not scanned: unknown, not safe.`);
+  for (const name of missingFlows ?? []) issues.push(`Starts flow ${name}, not followed: unknown, not safe`);
 
+  const unknown = unscanned.length > 0 || !!missingFlows?.size;
+  // An unresolved call is not a clean info finding, even when no local DB work was detected.
+  if (!ops.length && unknown) s = Math.max(s, 15);
   s = Math.max(0, Math.min(100, s));
   let level = levelOf(s);
   if (seOps.length && v67 && LEVELS.indexOf(level) < LEVELS.indexOf('medium')) level = 'medium';
 
   const dbModes = new Set(ops.map((o) => o.effective === 'security-enforced' ? 'user' : o.effective));
   const dbMode: Finding['dbMode'] = !ops.length ? 'none' : dbModes.size > 1 ? 'mixed' : dbModes.has('system') ? 'system' : 'user';
-  const effective = `${dbMode === 'none' ? (unscanned.length ? 'DB access unknown beyond this class' : 'no DB access') : dbMode === 'mixed' ? 'mixed user and system mode' : dbMode + ' mode'}, ${sharing === 'unknown' ? 'sharing unresolved' : sharing + ' sharing'}`;
+  const effective = `${dbMode === 'none' ? (unknown || c.flowRefs?.length ? 'DB access unknown beyond this class' : 'no DB access') : dbMode === 'mixed' ? 'mixed user and system mode' : dbMode + ' mode'}, ${sharing === 'unknown' ? 'sharing unresolved' : sharing + ' sharing'}`;
 
   // fix text
   const fixes: string[] = [];
@@ -457,6 +481,8 @@ function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDyna
   if (!v67 && v !== null && sysDefault.length) fixes.push('If you raise the version to 67, check first: (1) the agent user permission set grants read on every object and field the class uses, (2) tests run with System.runAs(agentUser), (3) queries that need system access carry `WITH SYSTEM_MODE`, (4) no `WITH SECURITY_ENFORCED` is left, (5) callers that relied on the old sharing default, (6) test classes also run in user mode at 67: inserts of test data can fail on field access until you use `insert as system` or run the setup as a user with access.');
   if (!v67 && v !== null && !sysDefault.length && fixes.length) fixes.push('Raising the class API version to 67 also makes an omitted sharing keyword mean `with sharing`.');
   if (unscanned.length) fixes.push('Include or review the missing classes before deciding that no change is needed.');
+  if (missingFlows?.size) fixes.push('Include or review the missing flow targets before deciding that no change is needed.');
+  else if (c.flowRefs?.length) fixes.push('Review database operations in the flow itself; only its Apex actions were scanned.');
   if (v67 && !fixes.length && ops.length) fixes.push('No change needed. Check that the agent user permission set grants read on the objects and fields used. User mode now filters what it cannot see.');
   if (v67 && !fixes.length && !ops.length) fixes.push('No database access in this class. Nothing to change.');
   if (!fixes.length) fixes.push(ops.length ? 'Review the listed statements.' : 'No database access in this class. Nothing to change.');

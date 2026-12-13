@@ -42,6 +42,8 @@ export interface ApexClass {
   refs: { name: string; kind: 'new' | 'static' | 'type' | 'dynamic' }[];
   classRefs: string[];
   dynamicTypeRefs: string[];
+  /** Flow API names referenced from Apex, or null for an unresolved dynamic target. */
+  flowRefs?: (string | null)[];
   ops: ApexOp[];
   usesStripInaccessible: boolean;
   /** True when the class source could not be read well enough. */

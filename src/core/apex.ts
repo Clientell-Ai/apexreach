@@ -71,6 +71,7 @@ export function isSensitiveObject(o: string): boolean {
 
 const KW = new Set(['if', 'for', 'while', 'switch', 'return', 'new', 'catch', 'when', 'else', 'try', 'do', 'this', 'super', 'null', 'true', 'false', 'void', 'static', 'public', 'private', 'global', 'class', 'instanceof', 'throw', 'final', 'transient', 'insert', 'update', 'delete', 'upsert', 'undelete', 'merge']);
 const PLATFORM_TYPES = new Set(('system database schema test security accesstype accesslevel sobjectaccessdecision type userinfo apexpages apex assert limits math encodingutil crypto json jsonparser jsongenerator jsonserdes url datetime date time string boolean decimal integer long double blob id object sobject list set map iterable iterator exception dmlexception queryexception nullpointerexception messaging cache flow auth connectapi visualforce site network restcontext restrequest restresponse pattern matcher label featuremanagement search trigger selectable comparable batchable queueable schedulable').split(' '));
+for (const name of 'http httprequest httpresponse eventbus approval savepoint continuation queueablecontext schedulablecontext finalizer finalizercontext callable request sobjecttype sobjectfield describesobjectresult describefieldresult logginglevel'.split(' ')) PLATFORM_TYPES.add(name);
 
 interface ClassRegion { name: string; start: number; bodyStart: number; end: number; sharing: Sharing; parent: number; isInterface: boolean; extendsName: string | null; implementsNames: string[]; mods: string }
 
@@ -93,8 +94,8 @@ function findRegions(code: string): ClassRegion[] {
     regions.push({
       name: m[2], start: m.index, bodyStart: open, end, sharing: sharingOf(mods),
       parent: -1, isInterface: m[1].toLowerCase() === 'interface',
-      extendsName: ext ? ext[1].split('.').pop()! : null,
-      implementsNames: imp ? imp[1].split(',').map((s) => s.trim().replace(/<.*$/, '').split('.').pop()!).filter(Boolean) : [],
+      extendsName: ext?.[1] ?? null,
+      implementsNames: imp ? imp[1].split(',').map((s) => s.trim().replace(/<.*$/, '')).filter(Boolean) : [],
       mods
     });
   }
@@ -142,6 +143,29 @@ function stmtEnd(code: string, from: number): number {
     else if (c === ';' && depth <= 0) return i;
   }
   return code.length;
+}
+
+// Read the single-name overload without confusing the namespace in a three-argument call for a flow name.
+function literalFlowName(code: string, orig: string, start: number): string | null {
+  const prefix = /^\s*\(\s*'( *)'\s*,/.exec(code.slice(start));
+  if (!prefix) return null;
+  const quote = start + prefix[0].indexOf("'");
+  const name = orig.slice(quote + 1, quote + 1 + prefix[1].length);
+  if (!/^[A-Za-z_]\w*$/.test(name)) return null;
+  const generic = /\bnew\s+[\w.]+\s*<[\w.\s,<>]+>/iy;
+  let depth = 0;
+  for (let i = start + prefix[0].length; i < code.length; i++) {
+    const c = code[i];
+    if (c === 'n' || c === 'N') {
+      generic.lastIndex = i;
+      if (generic.test(code)) { i = generic.lastIndex - 1; continue; }
+    }
+    if (c === '(' || c === '[' || c === '{') depth++;
+    else if (c === ')' && !depth) return name;
+    else if (c === ')' || c === ']' || c === '}') depth--;
+    else if (!depth && (c === ',' || c === ';')) break;
+  }
+  return null;
 }
 
 const STRIP_CALL = String.raw`(?:(?:System\s*\.\s*)?Security\s*\.\s*)stripInaccessible\s*\(\s*(?:System\s*\.\s*)?AccessType\s*\.\s*READABLE\s*,\s*`;
@@ -244,13 +268,23 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
   // Variable declarations give DML targets and class references. Ignore SOQL/SOSL syntax.
   const varType = new Map<string, string>();
   const declaredTypes = new Set<string>();
-  const vt = /(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*(?:<\s*([\w.]+)\s*>)?\s+([A-Za-z_]\w*)\s*(?==|;|,|\)|:)/g;
+  const qualifiedParts = new Set<number>();
+  const markQualified = (type: string, index: number) => {
+    if (type.includes('.')) for (const m of type.matchAll(/\w+/g)) qualifiedParts.add(index + m.index);
+  };
+  const vt = /(?<![\w.])([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*(?:<([\w.\s,<>]+)>)?\s+([A-Za-z_]\w*)\s*(?==|;|,|\)|:)/g;
   while ((pm = vt.exec(code))) {
     const { index } = pm;
     if (KW.has(pm[1].toLowerCase()) || qRanges.some(([a, b]) => index > a && index < b)) continue;
-    const t = pm[2] ?? pm[1];
+    const generic = pm[2]?.trim();
+    const t = generic && /^[\w.]+$/.test(generic) ? generic : pm[1];
     varType.set(pm[3].toLowerCase(), t.split('.').pop()!);
-    declaredTypes.add(t);
+    markQualified(pm[1], index);
+    declaredTypes.add(pm[1]);
+    if (pm[2]) for (const m of pm[2].matchAll(/[A-Za-z_][\w.]*/g)) {
+      declaredTypes.add(m[0]);
+      markQualified(m[0], index + pm[0].indexOf('<') + 1 + m.index);
+    }
   }
 
   // DML statements: insert x; update as user x; ...
@@ -296,20 +330,32 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
   // references to other classes
   const refs = new Map<string, 'new' | 'static' | 'type' | 'dynamic'>();
   const own = new Set(regions.map((r) => r.name.toLowerCase()));
+  const ownQualified: string[] = [];
+  for (const r of regions) ownQualified.push((r.parent === -1 ? '' : `${ownQualified[r.parent]}.`) + r.name.toLowerCase());
   const idre = /(?<![\w.'])([A-Z_a-z]\w*)(?=\s*(\.|\(|<|\s|,|\)|;|>|\[|$|:))/g;
   let im: RegExpExecArray | null;
-  const NEWRE = /\bnew\s+([A-Za-z_]\w*)/gi;
-  while ((im = NEWRE.exec(code))) refs.set(im[1], 'new');
-  const STATICRE = /(?<![\w.])([A-Za-z_]\w*)\s*\.\s*[A-Za-z_]\w*\s*\(/g;
-  while ((im = STATICRE.exec(code))) if (!refs.has(im[1])) refs.set(im[1], 'static');
-  while ((im = idre.exec(code))) { if (!refs.has(im[1])) refs.set(im[1], 'type'); }
-  for (const r of regions) { if (r.extendsName) refs.set(r.extendsName, 'type'); for (const x of r.implementsNames) refs.set(x, 'type'); }
+  const callSyntax = /(?<![\w.])(?:new\s+([\w.]+)\s*(?:\(|<|\[)|([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\.\s*[A-Za-z_]\w*\s*\()/gi;
+  const calls = [...code.matchAll(callSyntax)].filter((m) => !qRanges.some(([a, b]) => m.index > a && m.index < b));
+  for (const m of calls) {
+    const raw = m[1] ?? m[2];
+    const name = raw.replace(/\s+/g, '');
+    markQualified(raw, m.index + (m[1] ? m[0].indexOf(raw, 3) : 0));
+    if (m[1] || !refs.has(name)) refs.set(name, m[1] ? 'new' : 'static');
+  }
+  for (const name of declaredTypes) if (!refs.has(name)) refs.set(name, 'type');
+  for (const r of regions) {
+    const header = code.slice(r.start, r.bodyStart);
+    for (const m of header.matchAll(/(?:\bextends\s+|\bimplements\s+|,\s*)([\w.]+)/gi)) markQualified(m[1], r.start + m.index + m[0].lastIndexOf(m[1]));
+    if (r.extendsName) refs.set(r.extendsName, 'type');
+    for (const x of r.implementsNames) refs.set(x, 'type');
+  }
+  while ((im = idre.exec(code))) { if (!qualifiedParts.has(im.index) && !refs.has(im[1])) refs.set(im[1], 'type'); }
   const classRefs = new Map<string, string>();
   const dynamicTypeRefs: string[] = [];
   const fnOrig = /Type\s*\.\s*forName\s*\(\s*(?:'([\w.]+)'|([^)]*))\)/gi;
   for (const fm of orig.matchAll(fnOrig)) {
     if (!/^Type\s*\.\s*forName\s*\(/i.test(code.slice(fm.index, fm.index + fm[0].length))) continue;
-    if (fm[1]) refs.set(fm[1].split('.').pop()!, 'dynamic');
+    if (fm[1]) refs.set(fm[1], 'dynamic');
     else dynamicTypeRefs.push('Type.forName(' + (fm[2] ?? '').trim().slice(0, 40) + ')');
   }
   // A variable, parameter or catch name that equals a class name is not a reference to that class.
@@ -321,20 +367,24 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
   // Only report plausible class references, not every identifier in the reachability heuristic.
   const rememberClass = (name: string, instancePossible = false) => {
     const clean = name.replace(/\s+/g, '');
-    const root = clean.split('.')[0].toLowerCase();
-    if (own.has(root) || KW.has(root) || PLATFORM_TYPES.has(root) || isKnownSObject(root) || (instancePossible && declared.has(root))) return;
-    if (!classRefs.has(clean.toLowerCase())) classRefs.set(clean.toLowerCase(), clean);
+    const key = clean.toLowerCase();
+    const root = key.split('.')[0];
+    if (own.has(key) || ownQualified.includes(key) || KW.has(root) || PLATFORM_TYPES.has(root) || isKnownSObject(root) || key.endsWith('exception') || (instancePossible && declared.has(root))) return;
+    if (!classRefs.has(key)) classRefs.set(key, clean);
   };
-  const callSyntax = /(?<![\w.])(?:new\s+([\w.]+)\s*(?:\(|<|\[)|([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\.\s*[A-Za-z_]\w*\s*\()/gi;
-  for (const m of code.matchAll(callSyntax)) {
-    if (!qRanges.some(([a, b]) => m.index > a && m.index < b)) rememberClass(m[1] ?? m[2], !m[1]);
-  }
+  for (const m of calls) rememberClass(m[1] ?? m[2], !m[1]);
   for (const t of declaredTypes) rememberClass(t);
   for (const r of regions) {
     const header = code.slice(r.start, r.bodyStart);
     for (const m of header.matchAll(/(?:\bextends\s+|\bimplements\s+|,\s*)([\w.]+)/gi)) rememberClass(m[1]);
   }
   for (const r of refList) if (r.kind === 'dynamic') rememberClass(r.name);
+
+  const flowRefs = new Map<string, string | null>();
+  for (const m of code.matchAll(/\bFlow\s*\.\s*Interview\s*\.\s*([A-Za-z_]\w*)/gi)) {
+    const name = m[1].toLowerCase() === 'createinterview' ? literalFlowName(code, orig, m.index + m[0].length) : m[1];
+    flowRefs.set(name?.toLowerCase() ?? '', name);
+  }
 
   return {
     name: clsName, file, apiVersion,
@@ -345,7 +395,7 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
     implementsNames: top?.implementsNames ?? [],
     isTest: /@IsTest\b/i.test(code),
     annotations,
-    refs: refList, classRefs: [...classRefs.values()], dynamicTypeRefs,
+    refs: refList, classRefs: [...classRefs.values()], dynamicTypeRefs, flowRefs: [...flowRefs.values()],
     ops, usesStripInaccessible, partial
   };
 }
