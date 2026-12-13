@@ -41,6 +41,7 @@ export interface ApexClass {
   annotations: { invocable: boolean; rest: boolean; aura: boolean; restUrl?: string };
   refs: { name: string; kind: 'new' | 'static' | 'type' | 'dynamic' }[];
   classRefs: string[];
+  memberNames?: string[];
   dynamicTypeRefs: string[];
   /** Flow API names referenced from Apex, or null for an unresolved dynamic target. */
   flowRefs?: (string | null)[];

@@ -1,4 +1,4 @@
-import { parseApex, isSensitiveObject, sanitize } from './apex';
+import { parseApex, isSensitiveObject, memberOf, sanitize } from './apex';
 import { arr, parseXml, str } from './xml';
 import type { AgentInfo, TriggerInfo, ApexClass, EntryKind, EntryPoint, Finding, Level, Report, ScanOptions, SourceFile } from './types';
 
@@ -27,6 +27,7 @@ const LIMITS = [
   'apexreach reads the bot user name from Bot metadata. It does not read that user\'s permissions. Check the permission sets of the bot user in the org. Employee agents run as the signed-in user.',
   'An inner class with no keyword follows its own rules (API 67 and later: with sharing; older: the caller). It does not take the outer class keyword.',
   'References to classes outside the input, including managed packages, are not followed. Their behavior is unknown, not safe. In paste mode include helpers and their API versions to scan beyond the pasted entry class.',
+  'A qualified reference can be misread when a local class has the same name as a namespace and mentions the foreign class in its top-level body. A missing class named like a platform type can also be suppressed.',
   'Apex-started flows are followed to Apex actions and subflows when their metadata is present. This does not check database operations implemented in flow elements.'
 ];
 
@@ -233,19 +234,38 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
   if (!entries.length) warnings.push('No entry points found. Retrieve GenAiFunction, GenAiPlugin, GenAiPlannerBundle and Flow metadata, or pass --entry invocable,rest,aura.');
 
   // call graph: class -> edges
+  // null is a self reference; undefined is unknown. Always return the input key, not the declared name.
+  const resolveRef = (from: string, raw: string): string | null | undefined => {
+    const key = raw.replace(/\s+/g, '').toLowerCase();
+    if (classes.has(key)) return key === from ? null : key;
+    const [root, part] = key.split('.');
+    const outer = classes.get(root);
+    if (outer && memberOf(outer, part)) return root === from ? null : root;
+  };
   const implementers = new Map<string, string[]>();
-  for (const c of classes.values()) {
+  for (const [from, c] of classes) {
     for (const i of [...c.implementsNames, ...(c.extendsName ? [c.extendsName] : [])]) {
-      const k = i.toLowerCase(); (implementers.get(k) ?? implementers.set(k, []).get(k)!).push(c.name.toLowerCase());
+      const target = resolveRef(from, i);
+      if (target) (implementers.get(target) ?? implementers.set(target, []).get(target)!).push(from);
     }
   }
+  for (const targets of implementers.values()) targets.sort();
   const flowIssues = new Map<ApexClass, Set<string>>();
-  const edges = (c: ApexClass): { to: string; kind: string; via?: string[] }[] => {
-    const out: { to: string; kind: string; via?: string[] }[] = [];
-    for (const r of c.refs) { const to = r.name.toLowerCase(); if (classes.has(to)) out.push({ to, kind: r.kind }); }
-    if (c.extendsName) { const t = classes.get(c.extendsName.toLowerCase()); if (t) out.push({ to: t.name.toLowerCase(), kind: 'extends' }); }
-    for (const i of c.implementsNames) { const t = classes.get(i.toLowerCase()); if (t) out.push({ to: t.name.toLowerCase(), kind: 'implements' }); }
-    for (const impl of implementers.get(c.name.toLowerCase()) ?? []) out.push({ to: impl, kind: 'implementation' });
+  type Edge = { to: string; kind: string; via?: string[] };
+  const edgeCache = new Map<string, Edge[]>();
+  const edges = (from: string): Edge[] => {
+    const existing = edgeCache.get(from);
+    if (existing) return existing;
+    const c = classes.get(from)!;
+    const out: Edge[] = [];
+    const add = (raw: string, kind: string) => {
+      const to = resolveRef(from, raw);
+      if (to) out.push({ to, kind });
+    };
+    for (const r of c.refs) add(r.name, r.kind);
+    if (c.extendsName) add(c.extendsName, 'extends');
+    for (const i of c.implementsNames) add(i, 'implements');
+    for (const impl of implementers.get(from) ?? []) out.push({ to: impl, kind: 'implementation' });
     const missing = new Set<string>();
     for (const flow of c.flowRefs ?? []) {
       if (!flow) { missing.add('with an unresolved name'); continue; }
@@ -257,46 +277,50 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
       }
     }
     if (missing.size) flowIssues.set(c, missing);
+    edgeCache.set(from, out);
     return out;
   };
 
-  // BFS per entry kind to keep the shortest path and every kind that reaches a class
-  interface Reach { kinds: Set<EntryKind>; path: string[]; callers: Set<string>; entryFirst: boolean; flowModes: Set<string>; viaDynamic: boolean }
+  // BFS per entry kind. Stabilize equally distant paths against file-order changes.
+  interface Reach { kinds: Set<EntryKind>; path: string[]; callers: Set<string>; flowModes: Set<string>; viaDynamic: boolean }
   const reach = new Map<string, Reach>();
-  const queue: { key: string; path: string[]; kind: EntryKind; flowVia: string[] }[] = [];
-  for (const e of resolved) {
-    const key = e.cls.name.toLowerCase();
-    queue.push({ key, path: [...e.via, e.cls.name], kind: e.kind, flowVia: e.via });
-    const r = reach.get(key) ?? { kinds: new Set(), path: [...e.via, e.cls.name], callers: new Set(), entryFirst: true, flowModes: new Set(), viaDynamic: false };
-    r.entryFirst = true; for (const v of e.via) { const m = /\((\w+)\)$/.exec(v); if (m) r.flowModes.add(m[1]); }
+  const queue: { key: string; path: string[]; kind: EntryKind }[] = [];
+  const addFlowModes = (r: Reach, via: string[]) => {
+    for (const v of via) { const m = /\((\w+)\)$/.exec(v); if (m) r.flowModes.add(m[1]); }
+  };
+  for (const e of [...resolved].sort((a, b) => a.via.length - b.via.length
+    || a.target.localeCompare(b.target) || a.kind.localeCompare(b.kind) || a.via.join('>').localeCompare(b.via.join('>')))) {
+    const key = e.target.split('.')[0].toLowerCase();
+    const path = [...e.via, e.cls.name];
+    queue.push({ key, path, kind: e.kind });
+    const r = reach.get(key) ?? { kinds: new Set(), path, callers: new Set(), flowModes: new Set(), viaDynamic: false };
+    addFlowModes(r, e.via);
     reach.set(key, r);
   }
   // An invocable class that a flow calls takes that flow's run mode, even when the flow is not agent-linked.
   const flowModeFor = new Map<string, Set<string>>();
   for (const fl of flows.values()) for (const a of fl.apexActions) { const k = a.toLowerCase(); (flowModeFor.get(k) ?? flowModeFor.set(k, new Set()).get(k)!).add(fl.runMode); }
-  for (const e of resolved) if (e.kind === 'invocable') { const r = reach.get(e.cls.name.toLowerCase())!; for (const m of flowModeFor.get(e.cls.name.toLowerCase()) ?? []) r.flowModes.add(m); }
+  for (const e of resolved) if (e.kind === 'invocable') { const key = e.target.split('.')[0].toLowerCase(); for (const m of flowModeFor.get(key) ?? []) reach.get(key)!.flowModes.add(m); }
   const visited = new Set<string>();
   const flowEntries = new Set<string>();
-  while (queue.length) {
-    const { key, path, kind, flowVia } = queue.shift()!;
+  for (let head = 0; head < queue.length; head++) {
+    const { key, path, kind } = queue[head];
     const vk = key + '|' + kind;
     const r = reach.get(key)!;
     r.kinds.add(kind);
     if (visited.has(vk)) continue;
     visited.add(vk);
-    const c = classes.get(key)!;
-    for (const edge of edges(c)) {
+    for (const edge of edges(key)) {
       const nextPath = [...path, ...(edge.via ?? []), classes.get(edge.to)!.name];
-      const nr = reach.get(edge.to) ?? { kinds: new Set(), path: nextPath, callers: new Set(), entryFirst: false, flowModes: new Set(), viaDynamic: false };
+      const nr = reach.get(edge.to) ?? { kinds: new Set(), path: nextPath, callers: new Set(), flowModes: new Set(), viaDynamic: false };
       nr.callers.add(key);
       if (edge.kind === 'dynamic' || edge.kind === 'implementation') nr.viaDynamic = true;
-      for (const m of r.flowModes) nr.flowModes.add(m);
       if (edge.via) {
         flowEntries.add(edge.to);
-        for (const v of edge.via) { const m = /\((\w+)\)$/.exec(v); if (m) nr.flowModes.add(m[1]); }
+        addFlowModes(nr, edge.via);
       }
       reach.set(edge.to, nr);
-      queue.push({ key: edge.to, path: nextPath, kind, flowVia });
+      queue.push({ key: edge.to, path: nextPath, kind });
     }
   }
   cov.reachable = reach.size;
@@ -306,41 +330,48 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
   const eff = new Map<string, S>();
   const directKinds = new Map<string, Set<EntryKind>>();
   for (const e of resolved) {
-    const key = e.cls.name.toLowerCase();
+    const key = e.target.split('.')[0].toLowerCase();
     if (!directKinds.has(key)) directKinds.set(key, new Set());
     directKinds.get(key)!.add(e.kind);
   }
-  const own = (c: ApexClass, entries: Set<EntryKind> | undefined, flowModes: Set<string>, flowEntry: boolean): S | null => {
-    if (c.sharing === 'with') return 'with';
-    if (c.sharing === 'without') return 'without';
-    if (c.apiVersion !== null && c.apiVersion >= 67 && c.sharing === 'omitted') return 'with';
-    if (c.sharing === 'omitted' || c.sharing === 'inherited') {
-      // An old no-keyword class in an inheritance chain with a v67+ class takes with sharing.
-      let p = c.extendsName ? classes.get(c.extendsName.toLowerCase()) : undefined; let n = 0;
-      while (p && n++ < 10) { if (p.apiVersion !== null && p.apiVersion >= 67 && c.sharing === 'omitted') return 'with'; p = p.extendsName ? classes.get(p.extendsName.toLowerCase()) : undefined; }
+  const worst = (a?: S, b?: S): S | undefined => a === 'without' || b === 'without' ? 'without' : a ?? b;
+  const fixed = new Set<string>();
+  for (const [key, r] of reach) {
+    const c = classes.get(key)!;
+    const kinds = directKinds.get(key);
+    const flowEntry = flowEntries.has(key);
+    if (c.sharing === 'with' || c.sharing === 'without') {
+      fixed.add(key);
+      eff.set(key, c.sharing);
+    } else if (c.sharing === 'omitted' && c.apiVersion !== null && c.apiVersion >= 67) {
+      fixed.add(key);
+      eff.set(key, 'with');
+    } else if (kinds || flowEntry) {
+      const flowWithout = r.flowModes.has('SystemModeWithoutSharing');
+      const entryWithout = c.sharing === 'omitted' && (flowEntry || [...(kinds ?? [])].some((k) => k !== 'aura'));
+      eff.set(key, entryWithout || (flowWithout && (flowEntry || c.sharing === 'inherited')) ? 'without' : 'with');
+    } else if (c.sharing === 'omitted') {
+      // An old no-keyword non-entry class takes with sharing from a v67+ ancestor.
+      const seen = new Set([key]);
+      let from = key;
+      let parent = c.extendsName;
+      while (parent) {
+        const target = resolveRef(from, parent);
+        if (!target || seen.has(target)) break;
+        const ancestor = classes.get(target)!;
+        if (ancestor.apiVersion !== null && ancestor.apiVersion >= 67) { fixed.add(key); eff.set(key, 'with'); break; }
+        seen.add(target);
+        from = target;
+        parent = ancestor.extendsName;
+      }
     }
-    if (entries || flowEntry) {
-      if (!flowEntry && entries?.size === 1 && entries.has('aura') && c.sharing === 'omitted') return 'with';
-      if (flowModes.has('SystemModeWithoutSharing')) return 'without';
-      if (c.sharing === 'inherited') return 'with';
-      // omitted keyword at an entry point on an old API version: documented to run in system context for REST, async, flows, invocable actions
-      return 'without';
-    }
-    return null; // take from callers
-  };
-  for (let pass = 0; pass < 20; pass++) {
+  }
+  for (let pass = 0; pass < 2 * reach.size + 2; pass++) {
     let changed = false;
     for (const [key, r] of reach) {
-      const c = classes.get(key)!;
-      let v = own(c, directKinds.get(key), r.flowModes, flowEntries.has(key));
-      if (v === null) {
-        const cs = [...r.callers].map((k) => eff.get(k)).filter(Boolean) as S[];
-        if (cs.length) v = cs.includes('without') ? 'without' : 'with'; else v = null;
-      } else if (directKinds.has(key) && (c.sharing === 'omitted' || c.sharing === 'inherited')) {
-        // also a callee: keep worst
-        const cs = [...r.callers].map((k) => eff.get(k)).filter(Boolean) as S[];
-        if (cs.includes('without')) v = 'without';
-      }
+      if (fixed.has(key)) continue;
+      let v = eff.get(key);
+      for (const caller of r.callers) v = worst(v, eff.get(caller));
       if (v && eff.get(key) !== v) { eff.set(key, v); changed = true; }
     }
     if (!changed) break;
@@ -351,9 +382,8 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
     const c = classes.get(key)!;
     if (c.isTest && !options.includeTests) continue;
     const unscanned = [...new Map(c.classRefs.filter((name) => {
-      const ref = name.toLowerCase();
-      const target = classes.get(ref);
-      return !target || (target.isTest && !options.includeTests);
+      const target = resolveRef(key, name);
+      return target === undefined || (target !== null && classes.get(target)!.isTest && !options.includeTests);
     }).map((name) => [name.toLowerCase(), name])).values()];
     const f = score(c, r, eff.get(key) ?? 'unknown', unscanned, flowIssues.get(c), directKinds.get(key)?.has('aura') ?? false);
     findings.push(f);
