@@ -23,10 +23,10 @@ const LIMITS = [
   'Interface calls: every implementation of a reached interface or virtual class is treated as reachable. This can list classes the agent never runs.',
   'Triggers are listed, not followed. A trigger below API 67 runs in system mode even when the action that fired it is in user mode, so apexreach lists every such trigger on an object that reached code writes. Handler classes called from a trigger are not followed.',
   'The parser reads text, not the full Apex grammar. Rare syntax can hide a query or a call. A class with no meta file is read as an old API version.',
-  'Agent Script (.agent) and API 68 AiAgentDefinition files are read as text for apex:// and flow:// targets. The file format is not yet confirmed in Salesforce docs.',
+  'Agent Script (.agent) and API 68 AiAgentDefinition/AiAgentDefinitionVersion files are searched only for literal apex:// and flow:// targets. Structured API 68 targets are not supported. To retrieve the supported agent metadata types, use --api-version 67.0.',
   'apexreach reads the bot user name from Bot metadata. It does not read that user\'s permissions. Check the permission sets of the bot user in the org. Employee agents run as the signed-in user.',
   'An inner class with no keyword follows its own rules (API 67 and later: with sharing; older: the caller). It does not take the outer class keyword.',
-  'Managed package classes are not in a source tree, so calls into them are not followed.'
+  'References to classes outside the input, including managed packages, are not followed. Their behavior is unknown, not safe. In paste mode include helpers and their API versions to scan beyond the pasted entry class.'
 ];
 
 export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Report {
@@ -197,7 +197,7 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
     }
   }
 
-  // Agent Script and API 68 agent definitions: format not yet confirmed, so read apex:// and flow:// targets from the text
+  // Agent Script and API 68 agent definitions: literal URI targets only
   for (const f of agentScripts) {
     cov.xmlFiles++; cov.xmlParsed++;
     const nm = f.path.replace(/\\/g, '/').split('/').pop()!.split('.')[0];
@@ -284,8 +284,13 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
   // effective sharing by fixed point: inherited and omitted take the worst of their callers
   type S = 'with' | 'without';
   const eff = new Map<string, S>();
-  const entryKeys = new Set(resolved.map((e) => e.cls.name.toLowerCase()));
-  const own = (c: ApexClass, isEntry: boolean, flowModes: Set<string>): S | null => {
+  const directKinds = new Map<string, Set<EntryKind>>();
+  for (const e of resolved) {
+    const key = e.cls.name.toLowerCase();
+    if (!directKinds.has(key)) directKinds.set(key, new Set());
+    directKinds.get(key)!.add(e.kind);
+  }
+  const own = (c: ApexClass, entries: Set<EntryKind> | undefined, flowModes: Set<string>): S | null => {
     if (c.sharing === 'with') return 'with';
     if (c.sharing === 'without') return 'without';
     if (c.apiVersion !== null && c.apiVersion >= 67 && c.sharing === 'omitted') return 'with';
@@ -294,7 +299,8 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
       let p = c.extendsName ? classes.get(c.extendsName.toLowerCase()) : undefined; let n = 0;
       while (p && n++ < 10) { if (p.apiVersion !== null && p.apiVersion >= 67 && c.sharing === 'omitted') return 'with'; p = p.extendsName ? classes.get(p.extendsName.toLowerCase()) : undefined; }
     }
-    if (isEntry) {
+    if (entries) {
+      if (entries.size === 1 && entries.has('aura') && c.sharing === 'omitted') return 'with';
       if (flowModes.has('SystemModeWithoutSharing')) return 'without';
       if (c.sharing === 'inherited') return 'with';
       // omitted keyword at an entry point on an old API version: documented to run in system context for REST, async, flows, invocable actions
@@ -306,11 +312,11 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
     let changed = false;
     for (const [key, r] of reach) {
       const c = classes.get(key)!;
-      let v = own(c, entryKeys.has(key), r.flowModes);
+      let v = own(c, directKinds.get(key), r.flowModes);
       if (v === null) {
         const cs = [...r.callers].map((k) => eff.get(k)).filter(Boolean) as S[];
         if (cs.length) v = cs.includes('without') ? 'without' : 'with'; else v = null;
-      } else if (entryKeys.has(key) && (c.sharing === 'omitted' || c.sharing === 'inherited')) {
+      } else if (directKinds.has(key) && (c.sharing === 'omitted' || c.sharing === 'inherited')) {
         // also a callee: keep worst
         const cs = [...r.callers].map((k) => eff.get(k)).filter(Boolean) as S[];
         if (cs.includes('without')) v = 'without';
@@ -324,7 +330,12 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
   for (const [key, r] of reach) {
     const c = classes.get(key)!;
     if (c.isTest && !options.includeTests) continue;
-    const f = score(c, r, eff.get(key) ?? 'unknown');
+    const unscanned = [...new Map(c.classRefs.filter((name) => {
+      const ref = name.toLowerCase();
+      const target = classes.get(ref) ?? classes.get(ref.split('.')[0]);
+      return !target || (target.isTest && !options.includeTests);
+    }).map((name) => [name.toLowerCase(), name])).values()];
+    const f = score(c, r, eff.get(key) ?? 'unknown', unscanned, directKinds.get(key)?.has('aura') ?? false);
     findings.push(f);
   }
   // Triggers: parsed here, listed when below API 67 and on an object that reached code writes.
@@ -367,7 +378,7 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
 const levelOf = (n: number): Level => n >= 75 ? 'critical' : n >= 55 ? 'high' : n >= 35 ? 'medium' : n >= 15 ? 'low' : 'info';
 export const LEVELS: Level[] = ['info', 'low', 'medium', 'high', 'critical'];
 
-function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDynamic: boolean }, sharingIn: 'with' | 'without' | 'unknown'): Finding {
+function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDynamic: boolean }, sharingIn: 'with' | 'without' | 'unknown', unscanned: string[], auraEntry: boolean): Finding {
   let sharing: 'with' | 'without' | 'unknown' = sharingIn;
   const reasons: string[] = [];
   const issues: string[] = [];
@@ -386,19 +397,23 @@ function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDyna
   const sysOpsEarly = c.ops.some((o) => o.effective === 'system');
   const sharingMatters = sharing === 'without' && (!v67 || sysOpsEarly);
   if (sharing === 'without' && !sharingMatters) reasons.push('Without sharing, but at API 67 plain statements run in user mode, so the keyword does not bypass sharing');
-  if (sharingMatters) { s += 20; reasons.push(c.sharing === 'without' ? 'Declared without sharing' : `Runs without sharing (keyword ${c.sharing}, taken from ${c.sharing === 'inherited' ? 'the caller' : 'the entry context'})`); }
+  if (sharingMatters) {
+    s += 20;
+    if (c.sharing === 'without') reasons.push('Declared without sharing');
+    else if (sharingIn === 'without') reasons.push(`Runs without sharing through ${c.sharing === 'inherited' ? 'an inherited context' : 'a caller or entry context with no sharing keyword'}`);
+  }
   if (sharing === 'unknown') { s += 8; reasons.push('Sharing could not be resolved'); }
 
   const ops = c.ops;
   const sysOps = ops.filter((o) => o.effective === 'system');
   const hasDml = ops.some((o) => o.write);
   const sysWrite = sysOps.some((o) => o.write);
-  const sysRead = sysOps.some((o) => !o.write);
-  const unstripped = sysOps.filter((o) => !o.stripped);
-  if (unstripped.length) {
-    if (sysWrite) { s += 20; reasons.push('Writes in system mode (object and field permissions skipped)'); }
-    else if (sysRead) { s += 10; reasons.push('Reads in system mode (object and field permissions skipped)'); }
-  } else if (sysOps.length) { s += 4; reasons.push('System mode reads covered in part by stripInaccessible'); }
+  if (sysWrite) { s += 20; reasons.push('Writes in system mode (object and field permissions skipped)'); }
+  else if (sysOps.some((o) => !o.stripped)) { s += 10; reasons.push('Reads in system mode (object and field permissions skipped)'); }
+  else if (sysOps.length) { s += 4; reasons.push('System mode reads covered in part by stripInaccessible'); }
+  if (!v67 && c.sharing === 'omitted' && auraEntry) {
+    reasons.push(`An @AuraEnabled entry with no sharing keyword uses with sharing. ${sharing === 'without' ? 'Other reachable paths can still run without sharing. ' : ''}${sysOps.length ? 'The system-mode statements still skip object and field permissions.' : 'Sharing alone does not enforce object and field permissions.'}`);
+  }
 
   const objects = [...new Set(ops.flatMap((o) => o.objects))];
   const sensObjects = objects.filter(isSensitiveObject);
@@ -418,6 +433,7 @@ function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDyna
   if (c.partial && v === null) issues.push('No API version found. Treated as an old version.');
   if (r.viaDynamic) issues.push('Reached through an interface or virtual class. The agent may never run this class.');
   if (c.dynamicTypeRefs.length) issues.push(`Dynamic type lookup in this class (${c.dynamicTypeRefs[0]}). Reach beyond it is not followed.`);
+  for (const name of unscanned) issues.push(`Calls into ${name}, not scanned: unknown, not safe.`);
 
   s = Math.max(0, Math.min(100, s));
   let level = levelOf(s);
@@ -425,13 +441,14 @@ function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDyna
 
   const dbModes = new Set(ops.map((o) => o.effective === 'security-enforced' ? 'user' : o.effective));
   const dbMode: Finding['dbMode'] = !ops.length ? 'none' : dbModes.size > 1 ? 'mixed' : dbModes.has('system') ? 'system' : 'user';
-  const effective = `${dbMode === 'none' ? 'no DB access' : dbMode === 'mixed' ? 'mixed user and system mode' : dbMode + ' mode'}, ${sharing === 'unknown' ? 'sharing unresolved' : sharing + ' sharing'}`;
+  const effective = `${dbMode === 'none' ? (unscanned.length ? 'DB access unknown beyond this class' : 'no DB access') : dbMode === 'mixed' ? 'mixed user and system mode' : dbMode + ' mode'}, ${sharing === 'unknown' ? 'sharing unresolved' : sharing + ' sharing'}`;
 
   // fix text
   const fixes: string[] = [];
   if (sharing === 'without' && c.sharing === 'without' && !sharingMatters) fixes.push('Remove `without sharing` or change it to `with sharing`. At API 67 it does not bypass sharing for plain statements, but it hides intent.');
   else if (sharingMatters && c.sharing === 'without') fixes.push('Change `without sharing` to `with sharing`. If one query must see all rows, put it in a small inner class marked `without sharing` and document why.');
-  else if (sharingMatters && (c.sharing === 'inherited' || c.sharing === 'omitted') ) fixes.push(`Set \`with sharing\` on the class. Today it takes the sharing of ${c.sharing === 'inherited' ? 'its caller' : 'the entry context'}, which is without sharing here.`);
+  else if (sharingMatters && sharingIn === 'without' && (c.sharing === 'inherited' || c.sharing === 'omitted')) fixes.push('Set `with sharing` on the class. A caller or entry context runs it without sharing.');
+  else if (sharingMatters && innerWithout.length) fixes.push(`Review \`without sharing\` on the inner class ${innerWithout[0].inClass}. The outer sharing keyword does not apply to it.`);
   if (seOps.length && v67) fixes.push('Replace `WITH SECURITY_ENFORCED` with `WITH USER_MODE`. The class cannot be saved at API 67 until you do.');
   const sysDefault = sysOps.filter((o) => o.declared === 'default');
   if (sysDefault.length && !v67) fixes.push('Add `WITH USER_MODE` to each query, `as user` to each DML statement (or `AccessLevel.USER_MODE` to Database calls). Or raise the class API version to 67, which makes this the default.');
@@ -439,6 +456,7 @@ function score(c: ApexClass, r: { kinds: Set<EntryKind>; path: string[]; viaDyna
   if (explicitSys.length) fixes.push('Keep `WITH SYSTEM_MODE` only where the agent user must see more than its own access. Narrow the query, filter by the caller record, and write down why.');
   if (!v67 && v !== null && sysDefault.length) fixes.push('If you raise the version to 67, check first: (1) the agent user permission set grants read on every object and field the class uses, (2) tests run with System.runAs(agentUser), (3) queries that need system access carry `WITH SYSTEM_MODE`, (4) no `WITH SECURITY_ENFORCED` is left, (5) callers that relied on the old sharing default, (6) test classes also run in user mode at 67: inserts of test data can fail on field access until you use `insert as system` or run the setup as a user with access.');
   if (!v67 && v !== null && !sysDefault.length && fixes.length) fixes.push('Raising the class API version to 67 also makes an omitted sharing keyword mean `with sharing`.');
+  if (unscanned.length) fixes.push('Include or review the missing classes before deciding that no change is needed.');
   if (v67 && !fixes.length && ops.length) fixes.push('No change needed. Check that the agent user permission set grants read on the objects and fields used. User mode now filters what it cannot see.');
   if (v67 && !fixes.length && !ops.length) fixes.push('No database access in this class. Nothing to change.');
   if (!fixes.length) fixes.push(ops.length ? 'Review the listed statements.' : 'No database access in this class. Nothing to change.');

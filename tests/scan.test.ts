@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { formatTable, parseApex, sanitize, scanFiles } from '../src/core/index';
+import { formatMarkdown, formatTable, parseApex, sanitize, scanFiles } from '../src/core/index';
 import type { SourceFile } from '../src/core/index';
 
 function load(dir: string, out: SourceFile[] = []): SourceFile[] {
@@ -13,6 +13,10 @@ function load(dir: string, out: SourceFile[] = []): SourceFile[] {
 }
 const files = load(join(__dirname, '../examples/fake-org'));
 const byName = (r: ReturnType<typeof scanFiles>) => Object.fromEntries(r.findings.map((f) => [f.class, f]));
+const clsFiles = (name: string, content: string, version = 58): SourceFile[] => [
+  { path: `${name}.cls`, content },
+  { path: `${name}.cls-meta.xml`, content: `<ApexClass><apiVersion>${version}.0</apiVersion></ApexClass>` },
+];
 
 describe('fake org, agent metadata only', () => {
   const r = scanFiles(files);
@@ -26,6 +30,7 @@ describe('fake org, agent metadata only', () => {
     expect(f.UnreachableReport).toBeUndefined();
     expect(f.OrderStatusRest).toBeUndefined();
     expect(r.unresolvedEntries.map((u) => u.target)).toEqual(['Digest_Prompt']);
+    expect(r.findings.flatMap((finding) => finding.issues)).toEqual(['WITH SECURITY_ENFORCED does not compile at API 67 and later']);
   });
 
   it('ranks the without-sharing v62 helper that filters on agent input first', () => {
@@ -126,6 +131,121 @@ describe('triggers and inner classes', () => {
     const src = 'public with sharing class O { @InvocableMethod public static void r(List<String> x){} without sharing class W { void f(){ List<Account> a = [SELECT Id FROM Account]; } } }';
     const r = scanFiles([{ path: 'O.cls', content: src }, { path: 'O.cls-meta.xml', content: '<ApexClass><apiVersion>62.0</apiVersion></ApexClass>' }], { entry: ['invocable'] });
     expect(r.findings[0].sharingEffective).toBe('without');
+    expect(r.findings[0].reasons.join(' ')).not.toContain('keyword with, taken from the entry context');
+    expect(r.findings[0].fix).toContain('inner class W');
+  });
+});
+
+describe('stripInaccessible coverage', () => {
+  it('never discounts writes even when a system-mode read is stripped', () => {
+    const src = `public with sharing class Mixed {
+      @InvocableMethod public static void run(List<Account> accounts) {
+        Security.stripInaccessible(AccessType.READABLE, [SELECT Id FROM Account]);
+        insert accounts; update accounts; delete accounts; upsert accounts;
+        merge new Account(), accounts;
+        Database.update(accounts); Database.delete(accounts);
+      }
+    }`;
+    const ops = parseApex('Mixed.cls', 'Mixed', src, 58, true).ops;
+    const writes = ops.filter((o) => o.write);
+    expect(writes).toHaveLength(7);
+    expect(writes.every((o) => o.effective === 'system' && !o.stripped)).toBe(true);
+    expect(ops.filter((o) => o.stripped).map((o) => o.kind)).toEqual(['soql']);
+    const [f] = scanFiles(clsFiles('Mixed', src), { entry: ['invocable'] }).findings;
+    expect(f.level).toBe('medium');
+    expect(f.score).toBe(38); // API entry 10 + system-mode writes 20 + Account 8
+    expect(f.reasons.join(' ')).toContain('Writes in system mode');
+  });
+
+  it('credits only reads passed directly or through an adjacent assignment', () => {
+    const src = `public with sharing class Reads {
+      @InvocableMethod public static void run(List<Account> records) {
+        List<Account> rows = [SELECT Id FROM Account];
+        SObjectAccessDecision decision = Security.stripInaccessible(AccessType.READABLE, rows);
+        List<Contact> unguarded = [SELECT Id FROM Contact];
+        Security.stripInaccessible(AccessType.READABLE, Database.query('SELECT Id FROM Lead'));
+        Security.stripInaccessible(AccessType.UPDATABLE, [SELECT Id FROM Opportunity]);
+      }
+    }`;
+    expect(parseApex('Reads.cls', 'Reads', src, 58, true).ops.map((o) => o.stripped)).toEqual([true, false, true, false]);
+    const onlyGuarded = src.slice(0, src.indexOf('List<Contact>')) + '} }';
+    const [f] = scanFiles(clsFiles('Reads', onlyGuarded), { entry: ['invocable'] }).findings;
+    expect(f.score).toBe(22); // API entry 10 + partial cover 4 + Account 8
+    expect(f.reasons.join(' ')).toContain('System mode reads covered in part');
+  });
+});
+
+describe('unknown calls and entry contexts', () => {
+  it('flags missing helpers without mistaking platform or instance calls for missing classes', () => {
+    const src = `public with sharing class Entry {
+      @AuraEnabled public static void run(List<String> values) {
+        System.debug(values.isEmpty());
+        Schema.getGlobalDescribe();
+        Test.isRunningTest();
+        Database.LeadConvert conversion = new Database.LeadConvert();
+        MissingHelper.run();
+        pkg.RemoteHelper.run();
+        new OtherHelper();
+        TypedHelper helper;
+      }
+    }`;
+    const r = scanFiles(clsFiles('Entry', src, 67), { entry: ['aura'] });
+    expect(r.findings[0].issues).toEqual(['MissingHelper', 'pkg.RemoteHelper', 'OtherHelper', 'TypedHelper'].map((name) => `Calls into ${name}, not scanned: unknown, not safe.`));
+    expect(r.findings[0].fix).not.toContain('Nothing to change');
+    expect(r.findings[0].effective).toContain('DB access unknown');
+    expect(formatTable(r)).toContain('Calls into MissingHelper');
+    expect(r.limits.join(' ')).toContain('In paste mode');
+    const complete = scanFiles([...clsFiles('Entry', src, 67), ...clsFiles('MissingHelper', 'public class MissingHelper {}', 67)], { entry: ['aura'] });
+    expect(byName(complete).Entry.issues.join(' ')).not.toContain('MissingHelper');
+    expect(byName(complete).MissingHelper).toBeDefined();
+  });
+
+  it('uses with sharing for v66 Aura entries, but does not treat old plain reads as user mode', () => {
+    const src = 'public class Controller { @AuraEnabled public static void run() { List<Account> rows = [SELECT Id FROM Account]; } @InvocableMethod public static void runBatch(List<Account> accounts) {} }';
+    const source = clsFiles('Controller', src, 66);
+    const [f] = scanFiles(source, { entry: ['aura'] }).findings;
+    expect(f.sharingDeclared).toBe('omitted');
+    expect(f.sharingEffective).toBe('with');
+    expect(f.dbMode).toBe('system');
+    expect(f.reasons.join(' ')).toContain('still skip object and field permissions');
+    expect(f.fix).toContain('WITH USER_MODE');
+    expect(f.fix).not.toContain('Set `with sharing`');
+    expect(scanFiles(source, { entry: ['aura', 'invocable'] }).findings[0].sharingEffective).toBe('without');
+  });
+});
+
+describe('report and setup', () => {
+  it('renders bot labels, file paths, and warning text as literal Markdown', () => {
+    const label = '[Canary](#local-heading) ![x](https://example.invalid/a.png)';
+    const path = 'dir/`file`|part\n<img>/C.cls';
+    const r = scanFiles([
+      { path: 'B.bot-meta.xml', content: `<Bot><label>${label}</label></Bot>` },
+      { path, content: 'public class C { @AuraEnabled public static void run() {} }' },
+    ], { entry: ['aura'] });
+    const md = formatMarkdown(r);
+    expect(md).not.toMatch(/\[Canary\]\(|!\[x\]\(|https:\/\/|<img>|`file`|\n<img>/);
+    const text = md.replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)));
+    expect(text).toContain(label);
+    expect(text).toContain('- File: dir/`file`|part\\n<img>/C.cls');
+    expect(text).toContain('- No readable API version for C.');
+    expect(formatTable(r)).toContain(label);
+  });
+
+  it('labels the ranked count as findings because it includes a trigger', () => {
+    const r = scanFiles(files);
+    expect(formatMarkdown(r)).toContain('Reachable classes: 7. Findings ranked: 8.');
+    expect(formatTable(r)).toContain('8 findings ranked');
+  });
+
+  it('documents the locked install and explicit build', () => {
+    const readme = readFileSync(join(__dirname, '../README.md'), 'utf8');
+    expect(readme).toContain('npm ci && npm run build');
+  });
+
+  it('documents the API 67 retrieval path and structured API 68 limit', () => {
+    const readme = readFileSync(join(__dirname, '../README.md'), 'utf8');
+    expect(readme).toContain('--api-version 67.0');
+    expect(scanFiles([]).limits.join(' ')).toContain('Structured API 68 targets are not supported');
   });
 });
 
