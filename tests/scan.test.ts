@@ -102,10 +102,11 @@ describe('agent type and noise', () => {
     const r = scanFiles([{ path: 'genAiPlannerBundles/B_v1/B_v1.genAiPlannerBundle', content: bundle }, { path: 'bots/B.bot-meta.xml', content: bot }, { path: 'H.cls', content: 'public class H {}' }, { path: 'H.cls-meta.xml', content: '<ApexClass><apiVersion>62.0</apiVersion></ApexClass>' }]);
     expect(r.entries.map((e) => [e.kind, e.target])).toEqual([['agent-service', 'H']]);
   });
-  it('does not treat a catch variable named like a class as a reference, and keeps unknown types out of objects', () => {
+  it('resolves a catch receiver conservatively when a matching class is present and keeps unknown types out of objects', () => {
     const r = scanFiles(files, { entry: ['invocable'] });
     const f = byName(r);
-    expect(f.e).toBeUndefined();
+    expect(f.e.path).toEqual([...f.AuditLogger.path, 'e']);
+    expect(f.AuditLogger.issues).not.toContain('Calls into e, not scanned: unknown, not safe.');
     expect(f.AuditLogger.objects).toEqual([]);
     expect(f.AuditLogger.unresolvedTypes).toContain('LeadConvert');
   });

@@ -262,6 +262,7 @@ export function scanFiles(files: SourceFile[], options: ScanOptions = {}): Repor
       const to = resolveRef(from, raw);
       if (to) out.push({ to, kind });
     };
+    // Includes ambiguous call receivers. Only a scanned class can turn one into an edge.
     for (const r of c.refs) add(r.name, r.kind);
     if (c.extendsName) add(c.extendsName, 'extends');
     for (const i of c.implementsNames) add(i, 'implements');

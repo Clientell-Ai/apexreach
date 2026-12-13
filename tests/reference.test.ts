@@ -107,7 +107,7 @@ it.each([
     expect(f.Status.path).toEqual(['Entry', 'Status']);
     const shadow = scan([...run('Object Foo; Foo.instance.run();'), ...cls('Foo', 'public class Foo { public static Foo instance {get;set;} }')]);
     expect(shadow.Entry.issues).toEqual([]);
-    expect(shadow.Foo).toBeUndefined();
+    expect(shadow.Foo.path).toEqual(['Entry', 'Foo']);
   }],
   ['09 resolves literals dynamically, without substituting a namespace tail', () => {
     for (const name of ['Foo', 'Foo.Inner']) {
@@ -184,3 +184,79 @@ it.each([
     expect(r.findings.every((f) => f.entryKinds.length === 2 && !f.issues.length)).toBe(true);
   }],
 ] as const)('%s', (_name, check) => check(), 16_000);
+
+const helper = cls('Helper', `public without sharing class Helper {
+  public static Helper getInstance() { return new Helper(); }
+  public void run(List<Id> ids) { delete [SELECT Id FROM Account WHERE Id IN :ids]; }
+}`);
+
+it.each([
+  ['local variable', 'Helper helper = Helper.getInstance(); helper.run(ids);', ''],
+  ['variable in another method', 'Helper.getInstance().run(ids);', 'static void other() { String helper; }'],
+])('keeps the static factory edge despite a %s with the same name', (_label, body, other) => {
+  const entry = cls('Entry', `public with sharing class Entry {
+    @AuraEnabled public static void run(List<Id> ids) { ${body} }
+    ${other}
+  }`);
+  const f = scan([...entry, ...helper]);
+  expect(f.Entry.issues).toEqual([]);
+  expect(f.Helper).toMatchObject({ score: 68, level: 'high', hasDml: true, path: ['Entry', 'Helper'] });
+});
+
+it('assigns one disposition to each reference across name casing, file order, and candidate presence', () => {
+  for (const name of ['Helper', 'hELPER']) {
+    // Supply both a plausible class reference and a shadowed receiver of the same name.
+    const entry = run(`Helper helper = ${name}.getInstance(); helper.run(ids);
+      Entry.run(ids); HttpRequest req = new HttpRequest(); req.getEndpoint();
+      Object shadow; shadow.work(); GhostType ghost;`);
+    const parsed = parseApex(entry[0].path, 'Entry', entry[0].content, 62, true);
+    const candidates = new Set(parsed.classRefs.map((ref) => ref.toLowerCase()));
+    const graphCandidates = new Set(parsed.refs.map(({ name }) => name.toLowerCase()));
+    expect([...candidates].sort()).toEqual(['ghosttype', 'helper']);
+    for (const available of [true, false]) for (const reversed of [true, false]) {
+      const files = available ? [...entry, ...helper, ...cls('Shadow', 'public class Shadow {}')] : [...entry];
+      const f = scan(reversed ? files.reverse() : files);
+      const named = (name: string) => f.Entry.issues.includes(missing(name));
+      // Dispositions: target, own, attempted variable, platform, unknown.
+      const outcomes = new Map([
+        ['helper', [!!f.Helper, false, false, false, named('Helper')]],
+        ['ghosttype', [!!f.GhostType, false, false, false, named('GhostType')]],
+        ['entry', [false, !graphCandidates.has('entry'), false, false, named('Entry')]],
+        ['shadow', [!!f.Shadow, false, !f.Shadow && graphCandidates.has('shadow'), false, named('shadow')]],
+        ['httprequest', [!!f.HttpRequest, false, false, !candidates.has('httprequest') && graphCandidates.has('httprequest'), named('HttpRequest')]],
+      ]);
+      for (const candidate of candidates) expect(outcomes.has(candidate)).toBe(true);
+      for (const [name, observed] of outcomes) {
+        expect(observed.filter(Boolean), name).toHaveLength(1);
+      }
+      expect(!!f.Helper).toBe(available);
+      expect(!!f.Shadow).toBe(available);
+      expect(f.Entry.issues).toEqual(available ? [missing('GhostType')] : [missing('Helper'), missing('GhostType')]);
+    }
+  }
+});
+
+it('keeps array element types for DML targets, including whitespace and repeated dimensions', () => {
+  for (const [params, local, type] of [
+    ['List<Id> ids, Account[] accs', '', 'Account'],
+    ['', 'Account[] accs = new Account[0];', 'Account'],
+    ['', 'Account [] accs;', 'Account'],
+    ['', 'Account[][] accs;', 'Account'],
+    ['', 'Map<Id, Account>[] accs;', 'Map'],
+  ]) {
+    const content = `public with sharing class Entry {
+      @AuraEnabled public static void run(${params}) { ${local} update accs; }
+    }`;
+    const p = parseApex('Entry.cls', 'Entry', content, 58, true);
+    expect(p.classRefs).toEqual([]);
+    const f = scan([...cls('Entry', content, 58), ...trigger]);
+    if (type === 'Account') {
+      expect(p.ops[0].objects).toEqual(['Account']);
+      expect(f.Entry).toMatchObject({ score: 38, level: 'medium', issues: [] });
+      expect(f['AccountGate (trigger)']).toMatchObject({ score: 45, level: 'medium' });
+    } else {
+      expect(p.ops[0].unresolvedTypes).toEqual(['Map']);
+      expect(f['AccountGate (trigger)']).toBeUndefined();
+    }
+  }
+});

@@ -29,10 +29,15 @@ export function sanitize(src: string): string {
   return out.join('');
 }
 
-function lineOf(src: string, idx: number): number {
-  let l = 1;
-  for (let i = 0; i < idx && i < src.length; i++) if (src.charCodeAt(i) === 10) l++;
-  return l;
+/** Index of the first item that does not precede the offset. */
+function lowerBound<T>(items: T[], offset: number, position: (item: T) => number): number {
+  let lo = 0, hi = items.length;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (position(items[mid]) < offset) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 function matchBrace(code: string, open: number): number {
@@ -106,7 +111,15 @@ function readDecl(code: string, index: number) {
     if (end === null) return;
     args = code.slice(argsStart, end - 1);
     pos = skipSpace(code, end);
-  } else if (pos === typeEnd) return;
+  }
+  let array = false;
+  while (code[pos] === '[') {
+    const close = skipSpace(code, pos + 1);
+    if (code[close] !== ']') return;
+    array = true;
+    pos = skipSpace(code, close + 1);
+  }
+  if (args === undefined && !array && pos === typeEnd) return;
   const name = at(IDENT, code, pos)?.[0];
   if (!name) return;
   const end = pos + name.length;
@@ -117,7 +130,7 @@ function readDecl(code: string, index: number) {
   if (args) for (const m of args.matchAll(/[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*/g)) {
     types.push({ name: m[0], index: argsStart + m.index });
   }
-  return { end, name, element: generic && /^[\w.]+$/.test(generic) ? generic : base, types };
+  return { end, name, element: !array && generic && /^[\w.]+$/.test(generic) ? generic : base, types };
 }
 
 export function memberOf(cls: Pick<ApexClass, 'memberNames'>, part: string | undefined): boolean {
@@ -302,6 +315,8 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
 
   const usesStripInaccessible = /Security\s*\.\s*stripInaccessible\b/i.test(code);
   const ops: ApexOp[] = [];
+  const newlines: number[] = [];
+  for (let i = orig.indexOf('\n'); i !== -1; i = orig.indexOf('\n', i + 1)) newlines.push(i);
 
   function addOp(partial: Omit<ApexOp, 'effective' | 'stripped' | 'inClass' | 'line' | 'text' | 'unresolvedTypes'> & { unresolvedTypes?: string[] } & { idx: number; end: number }, returnsRows = false) {
     const ri = innermost(regions, partial.idx);
@@ -318,7 +333,7 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
       unresolvedTypes: unknownObjs,
       kind: partial.kind, declared: partial.declared, effective: eff,
       stripped: !partial.write && returnsRows && usesStripInaccessible && eff === 'system' && partial.declared === 'default' && passesRowsToStrip(code, partial.idx, partial.end),
-      write: partial.write, objects: partial.objects, line: lineOf(orig, partial.idx), text: stmt.slice(0, 220),
+      write: partial.write, objects: partial.objects, line: 1 + lowerBound(newlines, partial.idx, (i) => i), text: stmt.slice(0, 220),
       inputBound: partial.inputBound, sensitiveFields: partial.sensitiveFields, dynamic: partial.dynamic,
       inClass: ri >= 0 ? regions[ri].name : clsName
     });
@@ -338,6 +353,11 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
   }
 
   const qRanges: [number, number][] = [];
+  // Query ranges are appended in source order and do not overlap.
+  const inQuery = (offset: number) => {
+    const prior = qRanges[lowerBound(qRanges, offset, ([start]) => start) - 1];
+    return prior !== undefined && offset < prior[1];
+  };
   // inline SOQL / SOSL in brackets
   for (let i = 0; i < code.length; i++) {
     if (code[i] !== '[') continue;
@@ -364,7 +384,7 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
   const identifiers = /(?<![\w.])[A-Za-z_]\w*/g;
   while ((pm = identifiers.exec(code))) {
     const { index } = pm;
-    if (qRanges.some(([a, b]) => index > a && index < b)) continue;
+    if (inQuery(index)) continue;
     const decl = readDecl(code, index);
     if (!decl) continue;
     identifiers.lastIndex = decl.end;
@@ -379,7 +399,7 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
   const dml = /(?:^|[;{}\s])(insert|update|upsert|delete|undelete|merge)\s+(as\s+(?:user|system)\s+)?(?!\()([^;]*)/gi;
   while ((pm = dml.exec(code))) {
     const idx = pm.index + (pm[0].length - pm[0].trimStart().length);
-    if (qRanges.some(([a, b]) => idx > a && idx < b)) continue;
+    if (inQuery(idx)) continue;
     const before = code.slice(Math.max(0, pm.index - 40), pm.index + 1);
     if (/\.\s*$/.test(before.slice(0, -1))) continue; // method call, not statement
     const tail = pm[3];
@@ -421,7 +441,7 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
   const idre = /(?<![\w.'])([A-Z_a-z]\w*)(?=\s*(\.|\(|<|\s|,|\)|;|>|\[|$|:))/g;
   let im: RegExpExecArray | null;
   const callSyntax = /(?<![\w.])(?:new\s+([\w.]+)\s*(?:\(|<|\[)|([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\.\s*[A-Za-z_]\w*\s*\()/gi;
-  const calls = [...code.matchAll(callSyntax)].filter((m) => !qRanges.some(([a, b]) => m.index > a && m.index < b));
+  const calls = [...code.matchAll(callSyntax)].filter((m) => !inQuery(m.index));
   for (const m of calls) {
     const raw = m[1] ?? m[2];
     const name = raw.replace(/\s+/g, '');
@@ -429,10 +449,10 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
     if (m[1] || !refs.has(name)) refs.set(name, m[1] ? 'new' : 'static');
   }
   for (const name of declaredTypes) if (!refs.has(name)) refs.set(name, 'type');
-  const explicitTypes = new Set(declaredTypes);
+  const explicitTypes = new Set([...declaredTypes].map((name) => name.toLowerCase()));
   for (const r of regions) for (const t of r.headerRefs) {
     markQualified(t.name, t.index);
-    explicitTypes.add(t.name);
+    explicitTypes.add(t.name.toLowerCase());
     if (!refs.has(t.name)) refs.set(t.name, 'type');
   }
   while ((im = idre.exec(code))) { if (!qualifiedParts.has(im.index) && !refs.has(im[1])) refs.set(im[1], 'type'); }
@@ -444,7 +464,8 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
     if (fm[1]) refs.set(fm[1], 'dynamic');
     else dynamicTypeRefs.push('Type.forName(' + (fm[2] ?? '').trim().slice(0, 40) + ')');
   }
-  // A variable, parameter or catch name that equals a class name is not a reference to that class.
+  // Drop heuristic type tokens that are variables. Dotted calls may still name classes:
+  // keep them for resolution, but don't report an unresolved receiver as an unknown class.
   const declared = new Set<string>([...varType.keys(), ...inputNames]);
   for (const cm of code.matchAll(/\bcatch\s*\(\s*[\w.]+\s+(\w+)\s*\)/gi)) declared.add(cm[1].toLowerCase());
   const selfLow = clsName.toLowerCase();
@@ -453,7 +474,7 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
   const refList = [...refs.entries()].filter(([n, kind]) => {
     const key = n.toLowerCase();
     const [root, part] = key.split('.');
-    return !isOwn(key, root, part) && !(kind === 'static' ? declared.has(root) : kind === 'type' && declared.has(key) && !explicitTypes.has(n));
+    return !isOwn(key, root, part) && (kind !== 'type' || !declared.has(key) || explicitTypes.has(key));
   }).map(([name, kind]) => ({ name, kind }));
   // Only report plausible class references, not every identifier in the reachability heuristic.
   const rememberClass = (name: string, instancePossible = false) => {
