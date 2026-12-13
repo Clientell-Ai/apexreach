@@ -137,6 +137,54 @@ export function memberOf(cls: Pick<ApexClass, 'memberNames'>, part: string | und
   return part !== undefined && !!cls.memberNames?.includes(part);
 }
 
+type DeclSite = { name: string; index: number };
+type Span = { start: number; end: number };
+
+/** Resolve the lexical lifetime of exact-case receiver declarations in sanitized code. */
+function receiverScopes(code: string, sites: DeclSite[], classBodies: Set<number>): Map<string, Span[]> {
+  const scopes = new Map<string, Span[]>();
+  if (!sites.length) return scopes;
+  const scopesByBrace = new Map<number, Span>();
+  const braces: Span[] = [];
+  const parens: Span[] = [];
+  const bindings: { site: DeclSite; brace?: Span; paren?: Span }[] = [];
+  let next = 0;
+  for (let i = 0; i < code.length; i++) {
+    if (sites[next]?.index === i) {
+      const brace = braces.at(-1);
+      const paren = parens.at(-1);
+      bindings.push({ site: sites[next++], brace, paren: paren && paren.start > (brace?.start ?? -1) ? paren : undefined });
+    }
+    if (code[i] === '{') {
+      const scope = { start: i, end: code.length };
+      braces.push(scope);
+      scopesByBrace.set(i, scope);
+    } else if (code[i] === '}') {
+      const scope = braces.pop();
+      if (scope) scope.end = i;
+    } else if (code[i] === '(') {
+      parens.push({ start: i, end: code.length });
+    } else if (code[i] === ')') {
+      const scope = parens.pop();
+      if (scope) scope.end = i;
+    }
+  }
+  for (const { site, brace, paren } of bindings) {
+    let scope: Span;
+    if (paren) {
+      // Method and catch parameters (and braced loop variables) belong to the following body.
+      if (/\b(?:if|while|switch)\s*$/i.test(code.slice(Math.max(0, paren.start - 20), paren.start))) continue;
+      const body = scopesByBrace.get(skipSpace(code, paren.end + 1));
+      if (!body) continue;
+      scope = body;
+    } else if (brace) {
+      scope = { start: classBodies.has(brace.start) ? brace.start : site.index, end: brace.end };
+    } else continue;
+    (scopes.get(site.name) ?? scopes.set(site.name, []).get(site.name)!).push(scope);
+  }
+  return scopes;
+}
+
 interface HeaderRef { name: string; index: number }
 interface ClassRegion { name: string; start: number; bodyStart: number; end: number; sharing: Sharing; parent: number; isInterface: boolean; extendsName: string | null; implementsNames: string[]; headerRefs: HeaderRef[]; mods: string }
 
@@ -375,6 +423,11 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
   }
 
   // Variable declarations give DML targets and class references. Ignore SOQL/SOSL syntax.
+  const callSyntax = /(?<![\w.])(?:new\s+([\w.]+)\s*(?:\(|<|\[)|([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\.\s*[A-Za-z_]\w*\s*\()/gi;
+  const allCalls = [...code.matchAll(callSyntax)].filter((m) => !inQuery(m.index));
+  const rootOf = (receiver: string) => receiver.split('.')[0].trimEnd();
+  const receiverNames = new Set(allCalls.flatMap((m) => m[2] ? [rootOf(m[2])] : []));
+  const receiverDecls: DeclSite[] = [];
   const varType = new Map<string, string>();
   const declaredTypes = new Set<string>();
   const qualifiedParts = new Set<number>();
@@ -388,6 +441,7 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
     const decl = readDecl(code, index);
     if (!decl) continue;
     identifiers.lastIndex = decl.end;
+    if (receiverNames.has(decl.name)) receiverDecls.push({ name: decl.name, index });
     varType.set(decl.name.toLowerCase(), decl.element.split('.').pop()!);
     for (const t of decl.types) {
       declaredTypes.add(t.name);
@@ -440,12 +494,15 @@ export function parseApex(file: string, name: string, orig: string, apiVersion: 
   const ownInner = new Set(regions.filter((r) => r.parent !== -1).map((r) => r.name.toLowerCase()));
   const idre = /(?<![\w.'])([A-Z_a-z]\w*)(?=\s*(\.|\(|<|\s|,|\)|;|>|\[|$|:))/g;
   let im: RegExpExecArray | null;
-  const callSyntax = /(?<![\w.])(?:new\s+([\w.]+)\s*(?:\(|<|\[)|([A-Za-z_]\w*(?:\s*\.\s*[A-Za-z_]\w*)*)\s*\.\s*[A-Za-z_]\w*\s*\()/gi;
-  const calls = [...code.matchAll(callSyntax)].filter((m) => !inQuery(m.index));
-  for (const m of calls) {
+  const variableScopes = receiverScopes(code, receiverDecls, new Set(regions.map((r) => r.bodyStart)));
+  const calls: RegExpMatchArray[] = [];
+  for (const m of allCalls) {
     const raw = m[1] ?? m[2];
     const name = raw.replace(/\s+/g, '');
     markQualified(raw, m.index + (m[1] ? m[0].indexOf(raw, 3) : 0));
+    // A case-matching bound receiver is an instance call. Other spellings stay ambiguous.
+    if (m[2] && variableScopes.get(rootOf(m[2]))?.some((s) => s.start <= m.index && m.index < s.end)) continue;
+    calls.push(m);
     if (m[1] || !refs.has(name)) refs.set(name, m[1] ? 'new' : 'static');
   }
   for (const name of declaredTypes) if (!refs.has(name)) refs.set(name, 'type');

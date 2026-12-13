@@ -107,7 +107,7 @@ it.each([
     expect(f.Status.path).toEqual(['Entry', 'Status']);
     const shadow = scan([...run('Object Foo; Foo.instance.run();'), ...cls('Foo', 'public class Foo { public static Foo instance {get;set;} }')]);
     expect(shadow.Entry.issues).toEqual([]);
-    expect(shadow.Foo.path).toEqual(['Entry', 'Foo']);
+    expect(shadow.Foo).toBeUndefined();
   }],
   ['09 resolves literals dynamically, without substituting a namespace tail', () => {
     for (const name of ['Foo', 'Foo.Inner']) {
@@ -208,7 +208,7 @@ it('assigns one disposition to each reference across name casing, file order, an
     // Supply both a plausible class reference and a shadowed receiver of the same name.
     const entry = run(`Helper helper = ${name}.getInstance(); helper.run(ids);
       Entry.run(ids); HttpRequest req = new HttpRequest(); req.getEndpoint();
-      Object shadow; shadow.work(); GhostType ghost;`);
+      Object shadow; Shadow.work(); GhostType ghost;`);
     const parsed = parseApex(entry[0].path, 'Entry', entry[0].content, 62, true);
     const candidates = new Set(parsed.classRefs.map((ref) => ref.toLowerCase()));
     const graphCandidates = new Set(parsed.refs.map(({ name }) => name.toLowerCase()));
@@ -234,6 +234,41 @@ it('assigns one disposition to each reference across name casing, file order, an
       expect(f.Entry.issues).toEqual(available ? [missing('GhostType')] : [missing('Helper'), missing('GhostType')]);
     }
   }
+});
+
+it.each([
+  ['Helper', 'Widget helper = Widget.make(); helper.run();', ''],
+  ['E', 'try {} catch (Exception e) { e.getMessage(); }', ''],
+  ['Logger', 'Nebula.Logger logger; logger.debug();', ''],
+  ['Logger', 'logger.debug();', 'Nebula.Logger logger'],
+])('does not turn a declared receiver into an edge to %s', (target, body, params) => {
+  const entry = cls('Entry', `public with sharing class Entry { @AuraEnabled public static void run(${params}) { ${body} } }`);
+  const f = scan([...entry, ...cls(target, `public without sharing class ${target} { void work() { insert new Account(); } }`)]);
+  expect(f[target]).toBeUndefined();
+  expect(f.Entry.issues).not.toContain(missing(target));
+});
+
+it('keeps an exact spelling as a static receiver in a different method', () => {
+  const local = 'static void local() { Helper Helper; Helper.run(null); }';
+  const main = (body: string) => `public class Entry { ${local} @AuraEnabled public static void run() { ${body} } }`;
+  const refs = (body: string) => parseApex('Entry.cls', 'Entry', main(body), 62, true).refs;
+  expect(refs('').some((r) => r.name === 'Helper' && r.kind === 'static')).toBe(false);
+  expect(refs('Helper.getInstance();')).toContainEqual({ name: 'Helper', kind: 'static' });
+  expect(scan([...cls('Entry', main('Helper.getInstance();')), ...helper]).Helper.score).toBe(68);
+});
+
+it('does not reach same-named classes for variables across a synthetic 40-entry org', () => {
+  const names = ['logger', 'helper', 'e', 'ex', 'svc', 'util', 'result', 'client'];
+  const otherNames = ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo', 'Foxtrot', 'Golf'];
+  const entries = Array.from({ length: 40 }, (_, n) => {
+    const name = names[n % names.length];
+    return cls(`Entry${n}`, `public class Entry${n} { @AuraEnabled public static void run() { String ${name}; ${name}.trim(); } }`, 67);
+  }).flat();
+  const collisions = [...names.map((n) => n[0].toUpperCase() + n.slice(1)), ...otherNames]
+    .flatMap((n) => cls(n, `public without sharing class ${n} { void work() { insert new Account(); } }`));
+  const r = scanFiles([...entries, ...collisions], { entry: ['aura'] });
+  expect(r.coverage).toMatchObject({ apexFiles: 55, reachable: 40, findings: 40 });
+  expect(r.findings.flatMap((f) => f.issues)).toEqual([]);
 });
 
 it('keeps array element types for DML targets, including whitespace and repeated dimensions', () => {
