@@ -1,0 +1,29 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run build
+      - name: Smoke test the CLI
+        run: |
+          # Documented exit codes: 0 ok, 1 finding at or above --fail-on, 2 bad input.
+          scan_status=0
+          node dist/cli.mjs scan examples/fake-org > /dev/null || scan_status=$?
+          test "$scan_status" -eq 0
+          gate_status=0
+          node dist/cli.mjs scan examples/fake-org --fail-on high > /dev/null || gate_status=$?
+          test "$gate_status" -eq 1
