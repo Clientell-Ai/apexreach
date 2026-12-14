@@ -24,6 +24,9 @@ Options
   --fail-on <level>      exit 1 when any finding is at this level or above (low, medium, high, critical)
   --include-tests        include @IsTest classes
   -h, --help, -v, --version
+
+For manual retrieval with sf project retrieve start, pass --api-version 67.0 for now.
+Structured API 68 agent targets are not supported.
 `;
 
 function parseArgs(argv: string[]) {

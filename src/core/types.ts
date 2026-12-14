@@ -11,7 +11,7 @@ export interface ApexOp {
   declared: 'user' | 'system' | 'security-enforced' | 'default';
   /** Mode the platform applies, given the class API version. */
   effective: OpMode;
-  /** Partial FLS cover: class calls Security.stripInaccessible. */
+  /** Partial FLS cover: the result of this read is passed to Security.stripInaccessible. */
   stripped: boolean;
   write: boolean;
   objects: string[];
@@ -40,7 +40,11 @@ export interface ApexClass {
   isTest: boolean;
   annotations: { invocable: boolean; rest: boolean; aura: boolean; restUrl?: string };
   refs: { name: string; kind: 'new' | 'static' | 'type' | 'dynamic' }[];
+  classRefs: string[];
+  memberNames?: string[];
   dynamicTypeRefs: string[];
+  /** Flow API names referenced from Apex, or null for an unresolved dynamic target. */
+  flowRefs?: (string | null)[];
   ops: ApexOp[];
   usesStripInaccessible: boolean;
   /** True when the class source could not be read well enough. */
